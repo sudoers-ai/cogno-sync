@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0 — 2026-12-10
+
+- `group_lock` — a per-key turn lock that **fails CLOSED**, the counterpart to `locks` (which
+  fails open). `RoomLock` port, `InProcessRoomLock` (one `asyncio.Lock` per key), `RedisRoomLock`
+  (`SET NX EX` retried up to `wait_s`, owner-only Lua compare-and-delete release), and
+  `room_lock_for`. For a shared resource only one holder may touch at a time: a caller that
+  cannot take the lock in time, or that hits a backend error, is told `False` and runs nothing,
+  rather than proceeding without it. A plain timeout is silent; a backend error on the way to
+  that `False` is logged `event=group_room_lock_failed`.
+- `workers` — the worker skeleton for a process that runs a background loop:
+  - `workers.singleton` — one runner per named loop via a Postgres session advisory lock. `TRY`,
+    not a wait: the loser stands down immediately. `lock_key(name, *, namespace=…)` is a
+    deterministic signed 64-bit id (frozen by golden vectors — a restart recomputes the same id);
+    `SingletonLock`, `singleton_lock`. `psycopg` is lazy-imported.
+  - `workers.heartbeat` — the liveness file a process with no HTTP server rewrites each beat.
+    `Heartbeat`, `read_heartbeat`, `is_stale`, `format_status`; best-effort, and the state
+    directory is read from `$COGNO_WORKER_STATE_DIR` rather than a hardcoded temp path.
+- Still zero hard dependencies; `psycopg` is only needed to actually take a singleton lock.
+
 ## 0.1.1 — 2026-11-04
 
 - `locks.RedisLockProvider` RENEWS the TTL while the body runs. A heartbeat, every `ttl / 3`,
