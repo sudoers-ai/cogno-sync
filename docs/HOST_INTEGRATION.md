@@ -59,7 +59,26 @@ Every WARNING in `LOGGING.md` means *a guard you configured is not running right
 them. `DailyCap.hit` returning `0` is the same statement in a return value — treat it as
 "unknown", let the caller through, and count it.
 
-## 5. What stays out of the library
+One exception: `event=group_room_lock_failed` (`group_lock`, below) means the opposite — the
+protected work was SKIPPED, not that it ran unguarded. See section 5.
+
+## 5. The fail-CLOSED room lock and the worker skeleton
+
+Two public surfaces trade the other way from the four fail-open primitives:
+
+- **`cogno_sync.group_lock`** — `room_lock_for(redis)` gives a `RoomLock` whose `hold(key,
+  ttl=…)` yields `True` while the lock is held and `False` when it was not free in time or the
+  backend could not answer. It fails **CLOSED**: on `False` you run nothing. Use it for a shared
+  resource only one holder may touch at a time (a chat "room" where two concurrent turns would
+  both read-then-write the same budget). The key is yours to compose, as in section 2.
+- **`cogno_sync.workers`** — the skeleton for a process that is a background loop, not a server:
+  `singleton_lock(dsn, name)` (one runner per named loop, via a Postgres `pg_try_advisory_lock`
+  — a TRY, so the loser stands down at once) and `Heartbeat` (a liveness file under
+  `$COGNO_WORKER_STATE_DIR`, for a status probe). `lock_key`'s id is deterministic and
+  namespaced; pass `namespace=` to keep a deployment's ids stable across a rename. The loop body
+  and the supervisor that ties the lock to the heartbeat are yours to write.
+
+## 6. What stays out of the library
 
 Rates, ceilings, route prefixes, key formats, the message shown to a refused caller, and any
 escalation (a retry, a queue, a human). The primitives answer *may this proceed* and *has this

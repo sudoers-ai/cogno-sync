@@ -1,6 +1,6 @@
 [project]
 name = "cogno-sync"
-version = "0.1.1"
+version = "0.2.0"
 description = "Distributed coordination primitives for the Cogno stack — async lock, token-bucket rate limiter, claim-once idempotency store and rolling daily cap, each with an in-process default and a Redis adapter"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -33,6 +33,7 @@ Issues = "https://github.com/sudoers-ai/cogno-sync/issues"
 [project.optional-dependencies]
 redis = ["redis>=5.0"]
 asgi = ["starlette>=0.36"]
+postgres = ["psycopg>=3.1"]     # the worker singleton lock (pg_try_advisory_lock)
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23.0",
@@ -40,6 +41,7 @@ dev = [
     "redis>=5.0",       # the Redis adapters' own tests use fakes; this covers client_from_url
     "starlette>=0.36",  # the ASGI middleware + body-cap tests
     "httpx>=0.24",      # starlette.testclient
+    "psycopg>=3.1",     # the worker singleton lock tests import psycopg
     "ruff>=0.5",
     "mypy>=1.8",
 ]

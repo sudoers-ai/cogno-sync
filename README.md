@@ -115,12 +115,60 @@ apps in one runtime can differ.
 for the unauthenticated routes where the signature can only be verified *after* the payload is
 read, and where `await request.body()` would buffer an unbounded stream into the worker's heap.
 
+## A lock that fails CLOSED
+
+The four ports above fail open — the right trade on a request path. For a shared resource that
+only one holder may touch at a time (a chat "room" where two concurrent turns would both
+read-then-write the same budget), the opposite trade is needed, and that is `group_lock`:
+
+```python
+from cogno_sync import room_lock_for
+
+room_lock = room_lock_for(redis)        # InProcessRoomLock when redis is None
+
+async with room_lock.hold(f"room:{room_id}", ttl=180) as held:
+    if not held:
+        return   # busy, or the backend could not answer — stay silent, do NOT run the turn
+    ...
+```
+
+A caller that cannot take the lock within `wait_s`, or that hits a backend error, is told `False`
+and runs nothing. A plain timeout is silent (the room is simply busy); only a backend error on
+the way to that `False` is logged, `event=group_room_lock_failed`. Release is an owner-only Lua
+compare-and-delete, so a holder that outlived its TTL can never free the next holder's lock.
+
+## The worker skeleton
+
+For a process that is a background loop rather than a web server, `cogno_sync.workers` has two
+primitives:
+
+```python
+from cogno_sync.workers import singleton_lock, Heartbeat
+
+async with singleton_lock(dsn, "retention") as lock:
+    if not lock.held:
+        return 3                        # another process owns this loop — stand down
+    beat = Heartbeat("retention")
+    while running:
+        ...
+        if not await lock.still_held(): # the session lock dies with its connection
+            break
+        beat.write(passes=n)
+```
+
+`singleton_lock` is a Postgres `pg_try_advisory_lock` — a TRY (the loser is told no at once, not
+queued), session-scoped (released when the connection dies, including `kill -9`). `lock_key`'s
+id is a deterministic signed 64-bit integer, frozen by golden vectors so a restart recomputes the
+same id. `Heartbeat` writes a liveness file (under `$COGNO_WORKER_STATE_DIR`) for a status probe.
+The loop body and its supervisor are yours to write; this is only the lock and the beat.
+
 ## Install
 
 ```bash
 pip install cogno-sync                # zero hard dependencies
 pip install "cogno-sync[redis]"       # the cross-worker adapters
 pip install "cogno-sync[asgi]"        # the middleware + body cap
+pip install "cogno-sync[postgres]"    # the worker singleton lock (psycopg)
 pip install -e ".[dev]"               # tests + lint + type-check
 ```
 

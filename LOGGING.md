@@ -9,12 +9,26 @@ This library follows the Cogno house rule: **libraries emit, the host configures
 
 ## Level policy
 
-- **ERROR** — never emitted. Every degradation here is handled by design (fail-open), so it is
-  a WARNING; anything genuinely fatal propagates as an exception instead.
+- **ERROR** — one case only: `event=worker_lock_unavailable` (`workers.singleton`), when the
+  advisory-lock database cannot be reached and the worker stands DOWN rather than risk a second
+  runner. It is ERROR because the loop does not run at all until it is fixed.
 - **WARNING** — the fail-open paths, and they are the ones worth alerting on: the guard you
-  configured is not running right now.
-- **INFO/DEBUG** — not used. These primitives sit on the hot path; one line per request would
-  drown the log it was meant to help.
+  configured is not running right now. Anything genuinely fatal elsewhere propagates as an
+  exception instead of being logged.
+- **INFO/DEBUG** — not used on the hot-path primitives (lock, limiter, idempotency, daily cap):
+  one line per request would drown the log it was meant to help.
+
+**Two exceptions, both from the worker and room-lock pieces — which sit OFF the per-request hot
+path, so the hot-path reasoning above does not reach them:**
+
+- `cogno_sync.workers.heartbeat` emits `event=worker_heartbeat` at **INFO**. It is one beat per
+  loop cycle (seconds to minutes apart), the liveness signal of a process that has no HTTP server
+  — a rare, cheap marker, not a per-request line.
+- `cogno_sync.group_lock` fails **CLOSED**, not fail-open: in every busy case (a plain timeout
+  included) the caller runs **nothing** — the opposite of the fail-open guards above, which run
+  the body anyway. A plain timeout is silent; only a Redis error on the way to that decision is
+  logged, `event=group_room_lock_failed` at WARNING, and it means the protected work was SKIPPED,
+  not that it ran unguarded.
 
 ## What gets logged
 
@@ -30,6 +44,11 @@ This library follows the Cogno house rule: **libraries emit, the host configures
 | | `event=claim_release_failed` | a claim will expire by TTL rather than be released |
 | `cogno_sync.daily_cap` | `event=daily_cap_error` | the ceiling is not counting right now |
 | `cogno_sync.asgi` | `event=rate_limited` | a request was answered 429 (INFO-shaped, kept at WARNING so it is visible without turning INFO on for the hot path) |
+| `cogno_sync.group_lock` | `event=group_room_lock_failed` | a Redis error while taking or releasing the room lock — fail CLOSED: the caller is told the room is busy and runs NOTHING (a plain timeout is silent, not this event) |
+| `cogno_sync.workers.singleton` | `event=worker_lock_unavailable` | ERROR — the advisory-lock database could not be reached; the worker stands down rather than risk a second runner |
+| | `event=worker_lock_probe_failed` | the lock connection stopped answering — the lock is treated as lost and the worker stops |
+| `cogno_sync.workers.heartbeat` | `event=worker_heartbeat` | one liveness beat (INFO) — the worker is alive; carries its pass count and uptime |
+| | `event=worker_heartbeat_unwritable` | the heartbeat file could not be written — the loop keeps running; a status probe will report this worker as missing |
 
 Every message carries the `key=` it acted on. **Keys are composed by the caller**, so a key can
 carry identifying data: if that is true in your system, filter or hash it in your handler — this
