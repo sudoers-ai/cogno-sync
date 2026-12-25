@@ -117,9 +117,9 @@ class TaskSpawner:
         if task.cancelled():
             return
         exc = task.exception()
-        outcome = "raised" if exc is not None else "returned"
+        outcome = "raised" if isinstance(exc, BaseException) else "returned"
         log.error("event=worker_died name=%s outcome=%s error=%s", name, outcome,
-                  type(exc).__name__ if exc is not None else "-")
+                  type(exc).__name__ if isinstance(exc, BaseException) else "-")
         if self._on_exit is not None:
             with contextlib.suppress(Exception):
                 self._on_exit(name, outcome, exc)
@@ -198,22 +198,27 @@ class WorkerRegistry:
         """The declaration of one worker. The name comes from a command line and decides what is
         IMPORTED by a process that holds the database's credentials, so it is checked first: a plain
         identifier, of a module of this package."""
-        if not self._may_be(name):
-            raise self._unknown(f"{name!r} is not a worker")
-        try:
-            module = importlib.import_module(f"{self.package}.{name}")
-        except ImportError as exc:
-            raise self._unknown(f"{name!r} is not a worker") from exc
-        spec = getattr(module, "WORKER", None)
-        if not isinstance(spec, WorkerSpec):
-            raise self._unknown(f"{name!r} declares no WORKER")
-        if spec.name != name:
-            # Started under one name, locked and beating under another: two identities, two runners.
-            raise WorkerNotFound(f"module {name!r} declares WORKER.name={spec.name!r} — the two must match")
+        spec, why = self._look(name)
+        if spec is None:
+            raise WorkerNotFound(why)
         return spec
 
-    def _unknown(self, why: str) -> WorkerNotFound:
-        return WorkerNotFound(f"{why}; known: {', '.join(self.available())}")
+    def _look(self, name: str) -> "tuple[Optional[WorkerSpec], str]":
+        """The declaration, or why there is none, in words of ours: no text of an exception is read."""
+        known = f"; known: {', '.join(self.available())}"
+        if not self._may_be(name):
+            return None, f"{name!r} is not a worker{known}"
+        try:
+            module = importlib.import_module(f"{self.package}.{name}")
+        except ImportError:
+            return None, f"{name!r} is not a worker{known}"
+        spec = getattr(module, "WORKER", None)
+        if not isinstance(spec, WorkerSpec):
+            return None, f"{name!r} declares no WORKER{known}"
+        if spec.name != name:
+            # Started under one name, locked and beating under another: two identities, two runners.
+            return None, f"module {name!r} declares WORKER.name={spec.name!r} — the two must match"
+        return spec, ""
 
     def declared(self) -> "frozenset[str]":
         """The workers that LOAD. One that does not cannot be started either, so it is left out: to count
@@ -379,10 +384,9 @@ def main(registry: WorkerRegistry, *, dsn_env: str, lock_namespace: str,
         return EXIT_STOPPED
     if configure_logging is not None:
         configure_logging()
-    try:
-        spec = registry.load(args[0])
-    except WorkerNotFound as exc:
-        print(str(exc))
+    spec, why = registry._look(args[0])
+    if spec is None:
+        print(why)
         return EXIT_USAGE
     dsn = os.environ.get(dsn_env, "").strip()
     if not dsn:

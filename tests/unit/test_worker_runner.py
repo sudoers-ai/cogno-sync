@@ -436,6 +436,15 @@ def test_an_unknown_worker_is_two_and_no_database_is_said_by_name(registry, caps
         main(registry, argv=["sweep"], **kw)
 
 
+def test_what_a_broken_worker_says_never_carries_the_text_of_its_import_error(registry, capsys, caplog, tmp_path):
+    (tmp_path / "somebodys_workers" / "broken.py").write_text("raise ImportError('password=hunter2')")
+    assert main(registry, argv=["broken"], dsn_env="SOME_DSN", lock_namespace="acme:") == runner.EXIT_USAGE
+    assert "'broken' is not a worker" in capsys.readouterr().out
+    with pytest.raises(WorkerNotFound) as err:
+        registry.load("broken")
+    assert "hunter2" not in str(err.value) + caplog.text
+
+
 def test_the_command_runs_the_worker_and_returns_its_code(registry, monkeypatch):
     seen = SimpleNamespace(kw=None)
 
