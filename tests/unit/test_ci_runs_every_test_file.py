@@ -119,16 +119,45 @@ def _release() -> dict:
     return _workflow(WORKFLOWS / "release.yml")["jobs"]
 
 
-def test_nothing_is_published_before_the_suite_ran():
-    jobs, waits = _release(), {"publish"}
-    for _ in jobs:                            # what `publish` needs, and what that needs
+def _needs(jobs: dict, job: str) -> "set[str]":
+    """What must be green before ``job`` starts: what it needs, and what that needs."""
+    waits = {job}
+    for _ in jobs:
         needs = [jobs[name].get("needs", []) for name in waits]
         waits |= {name for need in needs for name in ([need] if isinstance(need, str) else need)}
-    assert {"test", "build"} < waits
-    assert not any(key in part for part in [jobs["test"], *jobs["test"]["steps"], jobs["publish"]]
-                   for key in ("if", "continue-on-error"))
+    return waits - {job}
+
+
+def _past_a_failure(jobs: dict) -> "list[str]":
+    """The jobs that a failed verification does not stop: one that does not wait for it, one with a
+    condition (``if: always()`` runs whatever became of the jobs it needs), one that calls a failure
+    green."""
+    return [name for name, job in jobs.items()
+            if (name != "test" and "test" not in _needs(jobs, name))
+            or any(key in part for part in [job, *job["steps"]] for key in ("if", "continue-on-error"))]
+
+
+def test_nothing_is_published_before_the_suite_ran():
+    jobs = _release()
+    assert _needs(jobs, "publish") == {"test", "build"}
+    assert _past_a_failure(jobs) == []
     ran = [paths for step in jobs["test"]["steps"] for paths in _paths(step.get("run", ""))]
     assert ran == [["tests/unit"]]
+
+
+@pytest.mark.parametrize("key, value", [("if", "always()"), ("continue-on-error", True)])
+@pytest.mark.parametrize("job", ["test", "build", "publish"])
+def test_a_job_that_goes_on_after_a_failure_would_be_seen(job, key, value):
+    whole, step = _release(), _release()
+    whole[job][key] = value
+    step[job]["steps"][-1][key] = value
+    assert _past_a_failure(whole) == _past_a_failure(step) == [job]
+
+
+def test_a_build_that_waits_for_nothing_would_be_seen():
+    jobs = _release()
+    del jobs["build"]["needs"]
+    assert _past_a_failure(jobs) == ["build", "publish"]
 
 
 @pytest.mark.parametrize("ref, released", [
