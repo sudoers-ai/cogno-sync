@@ -290,6 +290,16 @@ async def test_nor_when_the_database_does_not_answer():
     assert await start(run, dsn="host=127.0.0.1 port=1 connect_timeout=1") == 3 and ran == []
 
 
+def test_a_database_that_does_not_even_answer_for_the_lock_is_said(monkeypatch, caplog):
+    @contextlib.asynccontextmanager
+    async def mute(dsn, name, **kw):
+        await asyncio.sleep(3601)
+        yield Lock(held=False)
+    monkeypatch.setattr(runner, "singleton_lock", mute)
+    assert virtual_time.run(run_worker(spec(_forever, beat_s=30), dsn="db", lock_namespace="acme:")) == 3
+    assert caplog.text.count("event=worker_pass_stuck name=sweep") == 120
+
+
 @pytest.mark.parametrize("singleton, asked", [(True, True), (False, False), (None, True), (0, True)], ids=repr)
 async def test_only_the_literal_false_runs_without_the_lock(lock, singleton, asked):
     async def run(ctx):

@@ -108,6 +108,9 @@ Two public surfaces trade the other way from the four fail-open primitives:
     `on_exit` say it, also when it ended as cancelled and `shutdown()` had not asked for it: alert on
     the line, and restart the process. A worker in a process of its own exits 1, also when its loop only
     returned (`event=worker_failed outcome=returned`), and the unit starts it again.
+  - **`watched(name, limit_s)`** around each pass, with a time the pass should never take. A beat proves
+    the process, and not that its loop goes on: a pass over its time is said at ERROR, and the heartbeat
+    claims no health until it ends. `ReminderWorker` puts its own passes under it.
   - **`beat_s`** is also the time a check of the lock may take, and so how long two copies could overlap.
 
 ## 6. The sliding window
@@ -250,7 +253,11 @@ this is the order: the first two change nothing in the store.
   returns.
 - **Whatever stops the loop waits longer than `stop_grace_s + settle_grace_s`**: the `shutdown_timeout_s` of
   a `TaskSpawner`, the stop timeout of the service unit.
-- **A store call has no limit here.** Give your database driver one.
+- **A store call has no limit here.** Give your database driver two: one for a query (`statement_timeout`)
+  and one for a connection (`connect_timeout`). Without them a database that accepts the connection and
+  never answers stops every reminder. The worker says so at ERROR each time twice the `lease_s` has passed
+  (`event=worker_pass_stuck`), and the heartbeat of the process claims no health until the pass ends:
+  alert on both.
 
 ### The five ways a message may still arrive twice
 

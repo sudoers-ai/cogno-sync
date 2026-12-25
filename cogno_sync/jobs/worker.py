@@ -42,8 +42,13 @@ from cogno_sync._numbers import count, seconds
 from cogno_sync.jobs._calls import apart, ended, followed, hook, leave
 from cogno_sync.jobs.reminders import ERROR_OTHER, Reminder, error_class
 from cogno_sync.jobs.senders import Digest, SendOutcome, classify_send_exception, shown
+from cogno_sync.workers.heartbeat import watched
 
 log = logging.getLogger(__name__)
+
+
+#: How long a pass may take when the store does not say how long it claims for.
+_NO_LEASE_PASS_S = 600.0
 
 
 def _nobody() -> "Collection[str]":
@@ -73,7 +78,10 @@ class ReminderWorker:
     ignores its cut goes on running behind the worker, which says how many there are
     (``event=reminder_call_left_behind``) and, from the eighth on, does not call it until one ends. What has
     NO limit here is the store, so give your driver one, and the plain functions (``now_fn``,
-    ``rehearsal_tenants``, ``on_tick``), which must not block.
+    ``rehearsal_tenants``, ``on_tick``), which must not block. A pass that has not ended in twice the
+    store's ``lease_s`` is said at ERROR each time that passes again (``event=worker_pass_stuck
+    name=reminders``), and until it ends the heartbeat of the process claims no health
+    (:func:`~cogno_sync.workers.heartbeat.watched`).
 
     ``rehearsal_tenants()`` names the tenants whose reminders must not leave: they are logged, and end as
     ``rehearsed``. It is read before anything is claimed, and when it raises nothing is sent.
@@ -149,13 +157,14 @@ class ReminderWorker:
         raises: what was not sent comes back when its claim ends. Whoever was abandoned before that is
         still told to ``on_abandoned``; a cancellation tells nobody."""
         abandoned: "dict[str, dict[str, int]]" = {}
-        try:
-            return await self._drain(self._now() if now is None else now, abandoned)
-        except asyncio.CancelledError:
-            abandoned.clear()
-            raise
-        finally:
-            await self._tell_abandoned(abandoned)
+        with watched("reminders", 2 * self._lease_s if self._lease_s is not None else _NO_LEASE_PASS_S):
+            try:
+                return await self._drain(self._now() if now is None else now, abandoned)
+            except asyncio.CancelledError:
+                abandoned.clear()
+                raise
+            finally:
+                await self._tell_abandoned(abandoned)
 
     async def _drain(self, now: datetime, abandoned: "dict[str, dict[str, int]]") -> int:
         rehearsed = self._rehearsals()

@@ -244,12 +244,14 @@ A worker is a module of your package that declares `WORKER`:
 import asyncio
 import contextlib
 
+from cogno_sync.workers.heartbeat import watched
 from cogno_sync.workers.runner import WorkerSpec
 
 
 async def run(ctx):
     while not ctx.stop.is_set():
-        ...                                 # one pass, with a pool made from ctx.dsn
+        with watched("sweep", 600):         # a pass that takes longer is said, and the heartbeat is not "ok"
+            ...                             # one pass, with a pool made from ctx.dsn
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(ctx.stop.wait(), timeout=60)     # the rest, cut short by a stop
 

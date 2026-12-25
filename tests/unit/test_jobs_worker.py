@@ -24,6 +24,7 @@ from cogno_sync.jobs import reminders as rem
 from cogno_sync.jobs.reminders import InMemoryReminderStore, Reminder, UnguardedReminderStore
 from cogno_sync.jobs.senders import LoggingReminderSender, SendOutcome
 from cogno_sync.jobs.worker import ReminderWorker
+from cogno_sync.workers import heartbeat
 
 NOON = datetime(2031, 5, 6, 12, 0)
 FAIL = SendOutcome(False, "channel_5xx")
@@ -931,6 +932,46 @@ async def test_a_send_that_answers_while_it_is_being_cut_has_answered():
     store, sender = await filled(), Sender(answers_late)
     assert await worker(store, sender, max_send_s=0.02).tick() == 1
     assert (await status(store))[0] == "delivered"
+
+
+def test_a_store_that_never_answers_is_said_and_the_heartbeat_stops_claiming_health(tmp_path, monkeypatch, caplog):
+    """The property over 25 seeded days: one call of the store goes mute for a while. The pass is said to be
+    stuck once per two leases and no more, the beats agree with it, and what was due goes out after it."""
+    monkeypatch.setenv(heartbeat.STATE_DIR_ENV, str(tmp_path))
+    for seed in range(25):
+        r = random.Random(seed)
+        lease, mute = r.choice([30.0, 300.0]), r.choice(["due", "mark_sent", "bump_attempt"])
+        silent_for = r.uniform(0, 20 * lease)
+        if seed == 0:
+            lease, silent_for = 300.0, 86_401.0
+        caplog.clear()
+
+        async def day():
+            clock, silent = asyncio.get_running_loop().time, []
+
+            async def slow(self, *args):
+                if not silent:
+                    silent.append((clock(), clock() + silent_for))
+                    await asyncio.sleep(silent_for)
+                return await getattr(InMemoryReminderStore, mute)(self, *args)
+            store = type("Mute", (InMemoryReminderStore,), {mute: slow})(lease_s=lease, clock=clock)
+            await filled(row("a"), row("b"), store=store)
+            w = worker(store, Sender(*([FAIL] if mute == "bump_attempt" else []), SendOutcome(True)), clock=clock)
+            loop = asyncio.create_task(w.run(interval_s=5))
+            beat = heartbeat.Heartbeat("reminders", now=clock)
+            while not silent or clock() < silent[0][1] + 3 * lease:
+                await asyncio.sleep(lease / 3 + 0.01)
+                beat.write()
+                stuck = bool(silent) and silent[0][0] + 2 * lease < clock() < silent[0][1]
+                assert heartbeat.is_stale(heartbeat.read_heartbeat("reminders"), now=clock(),
+                                          stale_after_s=lease) is stuck, seed
+            assert all(x.sent for x in store._by_id.values()), seed
+            loop.cancel()
+        virtual_time.run(day())
+        lines = [m for m in caplog.records if "event=worker_pass_stuck name=reminders" in m.getMessage()]
+        assert len(lines) == int(silent_for // (2 * lease)) and {m.levelname for m in lines} <= {"ERROR"}, seed
+        if seed == 0:       # a whole day: it used to be a day with no line, and a heartbeat that said "alive"
+            assert len(lines) == 144 and "times=144 waited_s=86400" in lines[-1].getMessage()
 
 
 async def test_the_loop_sends_and_rests():

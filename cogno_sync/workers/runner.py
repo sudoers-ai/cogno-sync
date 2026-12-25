@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Collection, Coroutine, Iterable, Optional
 
 from cogno_sync._numbers import seconds
-from cogno_sync.workers.heartbeat import Heartbeat, format_status
+from cogno_sync.workers.heartbeat import Heartbeat, format_status, watched
 from cogno_sync.workers.singleton import singleton_lock
 
 log = logging.getLogger(__name__)
@@ -280,7 +280,8 @@ async def run_worker(spec: WorkerSpec, *, dsn: str, lock_namespace: str, stop_gr
     and is then cancelled; 0 cancels it at once. The lock is not checked in that time, so keep it short.
     When the lock is lost, the loop is always cancelled at once.
     ``probe_timeout_s`` is how long the check of the lock may take (the beat, by default): a connection
-    that does not answer proves nothing.
+    that does not answer proves nothing. A database that does not even answer the request for the lock is
+    said each time that passes (``event=worker_pass_stuck``), and the process goes on asking.
 
     The lock is given back only after the loop has ENDED. A loop that swallows its cancellation keeps this
     process, and the lock, until somebody kills it."""
@@ -292,7 +293,10 @@ async def run_worker(spec: WorkerSpec, *, dsn: str, lock_namespace: str, stop_gr
     _install_signal_handlers(ctx)
     beat = Heartbeat(spec.name)
     alone = spec.singleton is not False
-    async with singleton_lock(dsn, spec.name, enabled=alone, namespace=lock_namespace) as lock:
+    async with contextlib.AsyncExitStack() as stack:
+        with watched(spec.name, probe):
+            lock = await stack.enter_async_context(
+                singleton_lock(dsn, spec.name, enabled=alone, namespace=lock_namespace))
         if lock.held is not True:
             log.warning("event=worker_stand_down worker=%s lock_key=%s — cannot prove this process is the "
                         "only one; exiting", spec.name, lock.key)

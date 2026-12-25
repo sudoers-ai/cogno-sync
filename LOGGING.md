@@ -15,7 +15,8 @@ This library follows the Cogno house rule: **libraries emit, the host configures
   `event=reminder_tick_failed` (a whole pass broke), `event=reminder_refused` and
   `event=reminder_channel_refused` (a row or a channel that must not be used was handed over). In
   `cogno_sync.workers.runner`: `event=worker_died`, `event=worker_failed` and
-  `event=worker_lock_lost`, a loop that is not running any more.
+  `event=worker_lock_lost`, a loop that is not running any more. `event=worker_pass_stuck`
+  (`workers.heartbeat`): a loop that is running and does nothing, because one pass does not end.
 - **WARNING** — the fail-open paths, and they are the ones worth alerting on: the guard you
   configured is not running right now. Anything genuinely fatal elsewhere propagates as an
   exception instead of being logged.
@@ -31,7 +32,8 @@ path, so the hot-path reasoning above does not reach them:**
 
 - `cogno_sync.workers.heartbeat` emits `event=worker_heartbeat` at **INFO**. It is one beat per
   loop cycle (seconds to minutes apart), the liveness signal of a process that has no HTTP server
-  — a rare, cheap marker, not a per-request line.
+  — a rare, cheap marker, not a per-request line. While a pass is stuck its `note=` is `stuck`, and the
+  `last_beat` in the file stays at the last good one.
 - `cogno_sync.group_lock` fails **CLOSED**, not fail-open: in every busy case (a plain timeout
   included) the caller runs **nothing** — the opposite of the fail-open guards above, which run
   the body anyway. A plain timeout is silent; only a Redis error on the way to that decision is
@@ -91,6 +93,7 @@ every log call and every `raise` of the package.
 | `cogno_sync.workers.singleton` | `event=worker_lock_unavailable` | ERROR — the advisory-lock database could not be reached; the worker stands down rather than risk a second runner |
 | | `event=worker_lock_probe_failed` | the lock connection stopped answering — the lock is treated as lost and the worker stops |
 | `cogno_sync.workers.heartbeat` | `event=worker_heartbeat` | one liveness beat (INFO) — the worker is alive; carries its pass count and uptime |
+| | `event=worker_pass_stuck` | ERROR — a pass under `watched` (`name=reminders`: the one of `ReminderWorker`) has not ended in its time, and nothing behind it runs. `times=` is how often it was said, `waited_s=` how long it has been. It is said again until the pass ends, and meanwhile the heartbeat claims no health. Most often a database that accepts a connection and never answers: give the driver a query timeout |
 | | `event=worker_heartbeat_unwritable` | the heartbeat file could not be written — the loop keeps running; a status probe will report this worker as missing. Carries the `path`, the error's class and its `errno` |
 | `cogno_sync.workers.runner` | `event=worker_started` / `event=worker_stopped` | INFO — a worker process took its lock and runs / has ended |
 | | `event=worker_stand_down` | the process cannot prove it is the only one, and exits 3 without running. Normal for a second copy; for the only one, see `worker_lock_unavailable` |
