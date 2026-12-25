@@ -95,7 +95,7 @@ every log call and every `raise` of the package.
 | `cogno_sync.workers.runner` | `event=worker_started` / `event=worker_stopped` | INFO — a worker process took its lock and runs / has ended |
 | | `event=worker_stand_down` | the process cannot prove it is the only one, and exits 3 without running. Normal for a second copy; for the only one, see `worker_lock_unavailable` |
 | | `event=worker_lock_lost` | ERROR — the lock could not be shown to be held any more; the loop was cancelled, exit 4 |
-| | `event=worker_failed` | ERROR — the loop, or its supervision, raised; exit 1 |
+| | `event=worker_failed` | ERROR — the loop, or its supervision, ended and nobody had asked it to stop: `outcome=raised`, `cancelled`, or `returned` (with `error=-`); exit 1 |
 | | `event=worker_died` | ERROR — a loop inside the application ended on its own (`outcome=raised`, `returned` or `cancelled`: a cancellation the shutdown did not ask for); it runs nowhere until a restart |
 | | `event=worker_shutdown_timeout` | a loop did not end in `shutdown_timeout_s` and was left behind |
 | | `event=worker_shutdown_error` | a loop ended with an exception, seen at shutdown |

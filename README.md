@@ -268,8 +268,8 @@ sys.exit(main(WorkerRegistry("app.workers"), dsn_env="APP_PG_DSN", lock_namespac
 
 | Exit | Means |
 | --- | --- |
-| 0 | told to stop, or the loop returned |
-| 1 | the loop, or its supervision, raised |
+| 0 | told to stop, and stopped |
+| 1 | the loop ended and nobody had asked it to: it raised, was cancelled, or just returned |
 | 2 | no such worker |
 | 3 | it cannot prove it is the only one: another copy holds the lock, or the database did not answer |
 | 4 | it could prove it, and can no longer |

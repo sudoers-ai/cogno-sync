@@ -42,8 +42,8 @@ from cogno_sync.workers.singleton import singleton_lock
 log = logging.getLogger(__name__)
 
 #: The exit codes of :func:`run_worker`, for whatever starts the process again.
-EXIT_STOPPED = 0        # it was asked to stop, or the loop returned
-EXIT_FAILED = 1         # the loop raised
+EXIT_STOPPED = 0        # it was asked to stop, and stopped
+EXIT_FAILED = 1         # the loop ended and nobody had asked: it raised, was cancelled, or just returned
 EXIT_USAGE = 2          # no such worker
 EXIT_NOT_ALONE = 3      # another process has the lock, or the database did not answer: try again later
 EXIT_LOCK_LOST = 4      # it was alone and can no longer prove it
@@ -270,6 +270,9 @@ async def run_worker(spec: WorkerSpec, *, dsn: str, lock_namespace: str, stop_gr
                      lock_lost_code: int = EXIT_LOCK_LOST) -> int:
     """Run one worker until it is told to stop, and return the exit code.
 
+    A loop is meant to go on, so one that RETURNS before anybody asked it to stop has died like one that
+    raised: ``event=worker_failed`` and :data:`EXIT_FAILED`, for the supervisor to start it again.
+
     ``lock_namespace`` is part of the lock's id, and has no default because two processes with different
     ones do not see each other: every process of a deployment, and every version of it, passes the same.
 
@@ -308,9 +311,16 @@ async def run_worker(spec: WorkerSpec, *, dsn: str, lock_namespace: str, stop_gr
                 await asyncio.wait({body}, timeout=grace)
             for task in (body, watch):
                 if task.done() and _result(task) is _FAILED:
-                    log.error("event=worker_failed worker=%s error=%s", spec.name, _class_of(task))
+                    log.error("event=worker_failed worker=%s error=%s outcome=%s", spec.name, _class_of(task),
+                              "cancelled" if task.cancelled() else "raised")
                     return EXIT_FAILED
-            return lock_lost_code if watch.done() and _result(watch) is False else EXIT_STOPPED
+            if watch.done() and _result(watch) is False:
+                return lock_lost_code
+            if not ctx.stop.is_set():
+                log.error("event=worker_failed worker=%s error=- outcome=returned — the loop ended and nobody "
+                          "had asked it to", spec.name)
+                return EXIT_FAILED
+            return EXIT_STOPPED
         finally:
             # `stop` first: a wait that has just finished answers instead of being cancelled, and the
             # watch would then go on beating over a loop that is over.

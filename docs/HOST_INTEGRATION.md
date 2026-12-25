@@ -106,7 +106,8 @@ Two public surfaces trade the other way from the four fail-open primitives:
     is in, and is then cancelled. When the lock is lost it is cancelled at once.
   - **What a loop that ended means.** `TaskSpawner` does not start it again. `event=worker_died` and
     `on_exit` say it, also when it ended as cancelled and `shutdown()` had not asked for it: alert on
-    the line, and restart the process. A worker in a process of its own exits 1, and the unit does that.
+    the line, and restart the process. A worker in a process of its own exits 1, also when its loop only
+    returned (`event=worker_failed outcome=returned`), and the unit starts it again.
   - **`beat_s`** is also the time a check of the lock may take, and so how long two copies could overlap.
 
 ## 6. The sliding window

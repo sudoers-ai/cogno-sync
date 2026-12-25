@@ -6,13 +6,16 @@ import asyncio
 import contextlib
 import logging
 import math
+import random
 import signal
 import sys
 import textwrap
+from collections import Counter
 from types import SimpleNamespace
 
 import pytest
 
+import virtual_time
 from cogno_sync.workers import heartbeat as hb
 from cogno_sync.workers import runner
 from cogno_sync.workers.runner import (TaskSpawner, WorkerContext, WorkerNotFound, WorkerRegistry, WorkerSpec,
@@ -291,6 +294,7 @@ async def test_nor_when_the_database_does_not_answer():
 async def test_only_the_literal_false_runs_without_the_lock(lock, singleton, asked):
     async def run(ctx):
         assert (ctx.name, ctx.dsn) == ("sweep", "db") and not lock.freed
+        ctx.stop.set()
     assert await start(run, spec_over={"singleton": singleton}) == 0
     assert lock.asked == ("db", "sweep", asked, "acme:")
 
@@ -303,6 +307,7 @@ async def test_the_loop_runs_beats_and_leaves_nothing_behind(lock, caplog):
         while len(beats) < 3:
             beats.append(hb.read_heartbeat("sweep")["passes"])
             await asyncio.sleep(0.015)
+        ctx.stop.set()
     assert await start(run) == 0
     assert beats == sorted(beats) and beats[0] == 0 < beats[-1]
     assert hb.read_heartbeat("sweep") is None and lock.freed
@@ -312,7 +317,7 @@ async def test_the_loop_runs_beats_and_leaves_nothing_behind(lock, caplog):
 async def test_the_lock_is_checked_once_a_beat_and_each_beat_is_one_pass(lock, monkeypatch):
     written = []
     monkeypatch.setattr(runner.Heartbeat, "write", lambda self, *, passes, note: written.append(passes))
-    assert await start(lambda ctx: asyncio.sleep(0.2), spec_over={"beat_s": 0.05}) == 0
+    assert await start(lambda ctx: asyncio.sleep(0.2), spec_over={"beat_s": 0.05}) == 1, "it only returned"
     assert written == list(range(len(written))) and 1 <= lock.checks <= 4
 
 
@@ -323,6 +328,58 @@ async def test_a_loop_that_raises_exits_one(lock, exc, caplog):
     assert await start(run) == runner.EXIT_FAILED == 1
     assert f"event=worker_failed worker=sweep error={type(exc).__name__}" in caplog.text
     assert "ana-id" not in caplog.text and lock.freed
+
+
+async def test_a_loop_that_only_returns_has_died_too(lock, caplog):
+    """Nobody asked it to end, and nothing runs it any more: 0 would tell the supervisor that all is well."""
+    async def run(ctx):
+        return None
+    assert await start(run) == runner.EXIT_FAILED
+    assert "event=worker_failed worker=sweep error=- outcome=returned" in caplog.text and lock.freed
+
+
+def test_no_loop_ends_in_silence_whatever_ends_it(lock, caplog):
+    """The property over 300 seeded runs: a worker exits 0 only when it was ASKED to stop, and every other
+    end has an ERROR line and a code that a supervisor starts again."""
+    ends = Counter()
+    for seed in range(300):
+        r = random.Random(seed)
+        how, after = r.choice(["returns", "raises", "cancels itself", "goes on"]), r.uniform(0, 30)
+        asked = r.choice([None, r.uniform(0, 30)])
+        answers = [r.random() > 0.1 for _ in range(4)]
+        lock.answers = list(answers)
+
+        async def one():
+            stopped = []
+
+            async def run(ctx):
+                if asked is not None:
+                    asyncio.get_running_loop().call_later(
+                        asked, lambda: (stopped.append(len(errors())), ctx.stop.set()))
+                await asyncio.sleep(after)
+                if how == "raises":
+                    raise KeyError()
+                if how == "cancels itself":
+                    raise asyncio.CancelledError()
+                if how == "goes on":
+                    await _forever()
+            work = asyncio.ensure_future(run_worker(
+                spec(run, beat_s=r.uniform(1, 9)), dsn="db", lock_namespace="acme:", stop_grace_s=r.choice([0, 3])))
+            done, _ = await asyncio.wait({work}, timeout=200)
+            return (work.result() if done else None), stopped
+
+        def errors():
+            return [m for m in caplog.records if m.levelno >= logging.ERROR]
+        caplog.clear()
+        code, stopped = virtual_time.run(one())
+        ends[code] += 1
+        if code is None:
+            assert how == "goes on" and asked is None and all(answers), seed
+        elif code == 0:
+            assert stopped == [0] and not errors(), seed
+        else:
+            assert code in (runner.EXIT_FAILED, runner.EXIT_LOCK_LOST) and len(errors()) == 1, seed
+    assert min(ends[c] for c in (0, 1, 4)) > 20, ends
 
 
 async def _never():
@@ -359,6 +416,7 @@ async def test_the_code_of_a_lost_lock_and_the_time_of_a_check_can_be_chosen(loc
 
     async def run(ctx):
         await asyncio.sleep(0.1)
+        ctx.stop.set()
     assert await start(run, probe_timeout_s=1.0) == 0
     lock.answers = [slow]
     assert await start(run) == 4, "by default a check has the time of one beat"
@@ -421,7 +479,7 @@ async def test_the_process_ends_when_the_loop_ends_in_the_middle_of_a_check(lock
             await checking.wait()
             answered.set()
         lock.answers = [check]
-        assert await start(run, probe_timeout_s=5) == 0
+        assert await start(run, probe_timeout_s=5) == 1
 
 
 @pytest.mark.parametrize("over", [{"dsn": ""}, {"stop_grace_s": math.inf}, {"probe_timeout_s": 0}], ids=repr)
