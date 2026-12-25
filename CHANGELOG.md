@@ -78,25 +78,36 @@
   `monthly 31 08:00`), its next occurrence and the record of the task. Delivery is at least once:
   `due` claims with a lease, a store that does not say so is refused, each send is bounded, a restart
   lets the message in course finish, and one that left and could not be settled is not sent again by
-  the same worker. A row belongs to one tenant: the tenant is required wherever a row is named, and a
+  the same worker. Each row is read again right before its send, so one that was cancelled, moved or changed
+  while it waited is not sent as it was (`event=reminder_withdrawn`). A row the store cannot write is said,
+  goes last and holds nobody else (`event=reminder_store_failed`). A row belongs to one tenant: the tenant is required wherever a row is named, and a
   channel that answers for another tenant is refused. A rehearsal is a state of its own, never a
   delivery. Each protection has one named option that removes it. A sender or a hook that raises, hangs
   or cancels itself, and a store that fails, fail their own call and never the loop: the hooks have
-  `hook_timeout_s`, and at a stop what was sent has `settle_grace_s` of its own to be settled. A task goes
-  on by adding its next occurrence from `on_sent` or `on_abandoned_row`; any other `add` over a row that
-  ended is ignored and said (`event=reminder_add_ignored`). `due_at` has one form, a naive hour, and `add`
-  raises for any other. The six ways a message may still arrive twice, and the options of a safe
-  deployment in the order to turn them on, are in section 9 of `docs/HOST_INTEGRATION.md`. **This widens
+  `hook_timeout_s`, and at a stop what was sent has `settle_grace_s` of its own to be settled. A hook
+  that ignores its cut is counted and said, and is not called again with eight of them still running. A task
+  goes on by itself when the worker has `tasks=`: the next occurrence is one conditional write, so a task that
+  was cancelled during its send does not come back, and it is taken from the current hour, so an outage of a
+  month is one message and not thirty-one (`every_missed=True` sends them all). A reminder that is late is
+  still sent, and `Reminder.late_s` says by how much. An `add` over a row that ended is ignored and said
+  (`event=reminder_add_ignored`), but for the next occurrence of its task. `due_at` has one form, a naive hour, and `add`
+  raises for any other. What a deployment MUST have, the six ways a message may still arrive twice, and
+  what happens after an outage are in section 9 of `docs/HOST_INTEGRATION.md`. **This widens
   what the library owns**: it now also decides when a message to a person is due, and how its sending
   ended.
 - `LOGGING.md` is compared with the code by a test, in both directions.
+- `workers.heartbeat.watched` — one pass of a loop under a time it should never take. A pass over it is said
+  at ERROR, again and again (`event=worker_pass_stuck`), and until it ends the heartbeats of the process claim
+  no health: `last_beat` stops, `note` is `stuck`, and `--status` prints `STUCK`. `ReminderWorker` puts its
+  passes under twice the lease of its store.
 - `workers.runner` — what runs the loops. `TaskSpawner` starts them inside an application, says when one
   ends on its own (it raised, returned, or was cancelled by nobody here), does not start it again, and
   stops them in reverse order with a bound; `WorkerRegistry` finds the workers a package declares, and
   imports a module only after its name is found in the package; `run_worker` runs one of them as a
   process of its own, under the singleton lock and with a heartbeat; `main` is the command line (`<name>`,
   `--list`, `--status`). A process that cannot prove it is the only one does not run (exit 3), and one
-  that can no longer prove it stops (exit 4). `report_orphaned_loops` names the loops that would run in
+  that can no longer prove it stops (exit 4). A loop that ends with nobody asking, one that only returned
+  included, is an ERROR and exit 1. `report_orphaned_loops` names the loops that would run in
   no process. The package to scan, the logging configuration, the lock namespace and the name of the
   variable with the connection string are parameters.
 

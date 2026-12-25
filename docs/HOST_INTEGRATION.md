@@ -207,8 +207,29 @@ again is not detected.
 
 ## 9. Reminders and repeating tasks
 
-`cogno_sync.jobs` decides what is due, sends it once per claim and records how it ended. What a host
-brings to it:
+`cogno_sync.jobs` decides what is due, sends it once per claim and records how it ended.
+
+### Before it runs in production
+
+Each line is a MUST, and each has its reason below. With one of them missing, what the library promises (a
+reminder is not lost, not early, not another company's, and not sent after it was cancelled) is not true.
+
+- [ ] **The store asks for the tenant everywhere**: `get` and `cancel` find nothing without it, and an `add` over
+      an id of another tenant raises.
+- [ ] **`add`, `rearm` and every settle are ONE conditional statement**, as written below. Never a read and then a
+      write, and never a delete and then an insert.
+- [ ] **`get` reads the primary**, not a replica and not a cache.
+- [ ] **`lease_s=300`** in the store, and **`max_send_s=200`** in the worker: longer than the channel's own timeout.
+- [ ] **What stops the loop waits more than 7 seconds** (`stop_grace_s` 5 and `settle_grace_s` 2): the
+      `shutdown_timeout_s` of the `TaskSpawner`, or the stop timeout of the service unit. 10 is a good number.
+- [ ] **The database driver has a query timeout and a connection timeout**, both far below `lease_s`.
+- [ ] **A repeating task is one `add`**, when it is created, and `tasks=` in the worker; plus a sweep, at
+      start-up and every hour, for the active tasks that have no pending row.
+- [ ] **The supervisor starts the process again on exit codes 1, 3 and 4.**
+- [ ] **Somebody is told of every ERROR line** of `cogno_sync.jobs` and `cogno_sync.workers`, and of a heartbeat
+      that is stale or stuck.
+
+### What a host brings
 
 - **A durable `ReminderStore`.** `due` claims in the statement that reads (`FOR UPDATE SKIP LOCKED`), and
   `lease_s` says for how long; the worker refuses a store without it. Every settle (`mark_sent`,
@@ -242,7 +263,10 @@ brings to it:
   on the channel your directory records for the person, and sends nothing when no channel is known.
 - **Where a delivery is counted**: `on_sent`, after the row is settled. When it raises, or passes
   `hook_timeout_s`, it is logged and the message is not sent again. Check at start-up that your meter
-  exists.
+  exists. A hook must end when it is cancelled: one that swallows the cancellation goes on running behind
+  the worker (`event=reminder_call_left_behind`, with how many), and with EIGHT of them still running it is
+  not called at all until one ends (`error=TooManyLeft`). A sender that does the same is counted and said,
+  and never refused.
 - **`digest=`**, when the log should tell recipients apart. Without it no line does.
 
 ### The options that make it safe, in the order to turn them on
@@ -263,6 +287,8 @@ this is the order: the first two change nothing in the store.
   returns.
 - **Whatever stops the loop waits longer than `stop_grace_s + settle_grace_s`**: the `shutdown_timeout_s` of
   a `TaskSpawner`, the stop timeout of the service unit.
+- **The worker always needs `get(reminder_id, tenant_id)`**, from the first step; `release` comes with the claim,
+  and `rearm` with `tasks=`.
 - **A store call has no limit here.** Give your database driver two: one for a query (`statement_timeout`)
   and one for a connection (`connect_timeout`). Without them a database that accepts the connection and
   never answers stops every reminder. The worker says so at ERROR each time twice the `lease_s` has passed
