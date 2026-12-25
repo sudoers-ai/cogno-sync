@@ -348,7 +348,7 @@ asyncio.run(main())
 
 - **At least once.** The message leaves, then the row is settled. `due` claims what it returns for a
   lease, so two workers do not send the same row; a send is bounded by `max_send_s`, and none
-  starts that the claim could not outlast. A message may still arrive twice, in the five ways that
+  starts that the claim could not outlast. A message may still arrive twice, in the six ways that
   section 9 of `docs/HOST_INTEGRATION.md` lists.
 - **What was cancelled does not go out.** Each row is read again right before its send. One that was
   cancelled, moved or changed since it was claimed is not sent as it was. Once the send has begun it is too

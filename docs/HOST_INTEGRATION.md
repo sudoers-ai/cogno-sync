@@ -299,10 +299,19 @@ Nothing has a window after which it is dropped, and nothing is replayed in a row
 - With no `tasks=` the worker does not know the rule: the row that waited is sent when it is found, at whatever
   hour that is, and `arm_next(..., now=clock.now())` in your hooks then takes the next hour from now.
 
-### The five ways a message may still arrive twice
+### The two nights on which the clock changes
 
-Delivery is at least once. None goes out early, and each one is delivered or given up on with a line that
-says so (`event=reminder_abandoned`). One may be repeated when
+`due_at` is an hour on a wall clock, and once a year one hour happens twice. The row does not say which of the
+two it means, so it goes out in the FIRST: a reminder asked for an instant in the second one leaves up to one
+hour early. It is the only way in which one leaves early. In spring, an hour that does not exist goes out as
+soon as the clock has jumped over it. A repeating task fires once on each of those days. For "in 40 minutes",
+add to an instant with a zone and convert the result, `clock.to_wall(instant + timedelta(minutes=40))`: added
+to a wall-clock hour, the 40 minutes are another number on those two nights.
+
+### The six ways a message may still arrive twice
+
+Delivery is at least once. None goes out early (but for the night above), and each one is delivered or given up
+on with a line that says so (`event=reminder_abandoned`). One may be repeated when
 
 1. **the process dies** (`kill -9`, power) between the send and the settle;
 2. **the answer is lost**: the channel delivered, and the sender failed or was cut at `max_send_s`;
@@ -310,7 +319,11 @@ says so (`event=reminder_abandoned`). One may be repeated when
 4. **the settle fails and another process claims the row**, or this one after a restart. The worker that
    sent it remembers that it did, and only marks it; nobody else knows (`event=reminder_unsettled`);
 5. **the settle is late**: `mark_sent` lands after the claim has ended, and another worker already has the
-   row.
+   row;
+6. **a failed try is written late**: `bump_attempt` (or `release`) gives the row back to the queue. When it
+   lands after the claim has ended, and another worker is sending the row by then, it ends THAT worker's claim:
+   a third pass is handed the row, and both send it. Your store can close this one: `due` writes who claimed
+   (`claimed_by`, one id per process), and the two calls end a claim only if it is their own.
 
 If a second message would do harm, give your channel an idempotency key made of `reminder_id` and `due_at`.
 

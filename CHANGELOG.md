@@ -85,7 +85,7 @@
   `hook_timeout_s`, and at a stop what was sent has `settle_grace_s` of its own to be settled. A task goes
   on by adding its next occurrence from `on_sent` or `on_abandoned_row`; any other `add` over a row that
   ended is ignored and said (`event=reminder_add_ignored`). `due_at` has one form, a naive hour, and `add`
-  raises for any other. The five ways a message may still arrive twice, and the options of a safe
+  raises for any other. The six ways a message may still arrive twice, and the options of a safe
   deployment in the order to turn them on, are in section 9 of `docs/HOST_INTEGRATION.md`. **This widens
   what the library owns**: it now also decides when a message to a person is due, and how its sending
   ended.

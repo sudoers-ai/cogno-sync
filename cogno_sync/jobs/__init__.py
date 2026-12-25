@@ -10,7 +10,7 @@
 
 **Delivery is AT LEAST ONCE.** A message leaves and then the row is settled: two steps, two systems.
 What this package does is make the second message rare, and say when it can happen:
-:class:`~cogno_sync.jobs.worker.ReminderWorker` lists the cases it closes and the five it cannot.
+:class:`~cogno_sync.jobs.worker.ReminderWorker` lists the cases it closes and the six it cannot.
 
 **A row belongs to one tenant.** The tenant is a required argument wherever a caller names a row, a
 row never changes tenant, and a channel that answers for another tenant is refused.

@@ -15,7 +15,7 @@ from cogno_sync.jobs import recurring as rec
 from cogno_sync.jobs.recurring import (InMemoryScheduledTaskStore, ScheduledTask, ScheduledTaskStore, TaskRule,
                                        UnguardedScheduledTaskStore, draw_due, next_occurrence, parse_rule)
 from cogno_sync.jobs.reminders import (KIND_SCHEDULED_TASK, InMemoryReminderStore, OwnedByAnotherTenant,
-                                       Reminder)
+                                       Reminder, WallClock)
 from cogno_sync.jobs.senders import ChannelReminderSender, SendOutcome
 from cogno_sync.jobs.worker import ReminderWorker
 
@@ -754,3 +754,39 @@ async def test_a_task_whose_last_day_passed_in_the_outage_is_closed():
                        tasks=tasks)
     assert await w.tick() == 0
     assert (await store.get(rec.task_reminder_id("t1"), "acme")).status == "abandoned"
+
+
+@pytest.mark.parametrize("night, hours_that_day", [
+    (datetime(2031, 3, 30), 23), (datetime(2031, 10, 26), 25)], ids=["spring", "autumn"])
+async def test_on_the_night_the_clock_changes_nothing_is_lost_and_only_the_repeated_hour_is_early(
+        night, hours_that_day):
+    """Lisbon, minute by minute. One reminder for every ten minutes of real time, one task inside the hour that
+    is missing or repeated and one after it."""
+    clock, store, tasks, left = WallClock("Europe/Lisbon"), InMemoryReminderStore(), InMemoryScheduledTaskStore(), {}
+    start = night.replace(tzinfo=clock.zone()).astimezone(timezone.utc)
+    minutes = [start + timedelta(minutes=m) for m in range(hours_that_day * 60)]
+    asked = {f"r{i}": instant for i, instant in enumerate(minutes[:-30:10])}
+    for rid, instant in asked.items():
+        await store.add(Reminder(rid, "acme", clock.to_wall(instant), "ana", "hello"))
+    for tid, text in (("t1", "daily 01:30"), ("t2", "daily 08:00")):
+        await tasks.add(replace(at_eight(tid), rule=rule(text)))
+        await store.add(first(text, tid, clock.to_wall(start)))
+
+    class Sender:
+        async def send_outcome(self, reminder):
+            left.setdefault(reminder.reminder_id, []).append(at)
+            return SendOutcome(True)
+    w = ReminderWorker(store, Sender(), now_fn=lambda: clock.to_wall(at), max_attempts=3, max_send_s=5, tasks=tasks)
+    for at in minutes:
+        await w.tick()
+    assert {rid: len(when) for rid, when in left.items()} == {**dict.fromkeys(asked, 1), "sched_task:t1": 1,
+                                                             "sched_task:t2": 1}
+    early = {rid: asked[rid] - left[rid][0] for rid in asked if left[rid][0] != asked[rid]}
+    if hours_that_day == 23:
+        assert early == {}
+        assert clock.to_wall(left["sched_task:t1"][0]).time().isoformat() == "02:00:00", "01:30 did not exist"
+    else:
+        assert len(early) == 6 and set(early.values()) == {timedelta(hours=1)}
+        assert all(asked[rid].astimezone(clock.zone()).fold == 1 for rid in early), "the second 01:00 to 02:00"
+        assert clock.to_wall(left["sched_task:t1"][0]).time().isoformat() == "01:30:00"
+    assert clock.to_wall(left["sched_task:t2"][0]).time().isoformat() == "08:00:00"

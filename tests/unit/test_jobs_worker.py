@@ -890,7 +890,7 @@ async def test_a_moved_row_is_a_new_message_even_if_the_old_one_was_not_settled(
 @pytest.mark.parametrize("way", ["the answer is lost", "a stop cuts the send", "the settle fails", "the settle is late"])
 async def test_a_reminder_arrives_twice_in_the_ways_the_module_names(way, caplog):
     """What :mod:`cogno_sync.jobs.worker` says it cannot close, so that nobody reads it as closed. The
-    fifth, a process that dies, is the last test of this file."""
+    sixth is the next test, and a process that dies the last one of this file."""
     clock, arrived, twice = Clock(), [], []
 
     class Store(InMemoryReminderStore):
@@ -926,6 +926,30 @@ async def test_a_reminder_arrives_twice_in_the_ways_the_module_names(way, caplog
         await second()
     assert arrived == ["r1", "r1"] and (await status(store))[0] == "delivered"
     assert ("event=reminder_unsettled" in caplog.text) is (way == "the settle fails")
+
+
+async def test_a_failed_try_that_is_written_late_ends_the_claim_of_another_worker():
+    """The sixth way: worker A's ``bump_attempt`` lands while B is sending the row, and C is handed it too. The
+    store in memory does not know who claimed."""
+    clock, arrived, others = Clock(), [], []
+
+    class Store(InMemoryReminderStore):
+        async def bump_attempt(self, reminder_id, due_at):
+            clock.t += 31                                   # A's claim ends before its write lands
+            others.append(asyncio.create_task(worker(self, Sender(slow), clock=clock).tick()))
+            while not arrived:
+                await asyncio.sleep(0)
+            return await super().bump_attempt(reminder_id, due_at)
+
+    async def slow(reminder):
+        arrived.append(reminder.reminder_id)
+        await asyncio.sleep(0.02)
+        return SendOutcome(True)
+    store = await filled(store=Store(lease_s=30, clock=clock))
+    await worker(store, Sender(FAIL), clock=clock).tick()
+    await worker(store, Sender(slow), clock=clock).tick()
+    await asyncio.wait(others)
+    assert arrived == ["r1", "r1"]
 
 
 # ── told twice: what runs after the send, and a store that repeats itself ────────────────

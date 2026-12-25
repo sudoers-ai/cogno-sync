@@ -9,7 +9,7 @@ already on its way: it arrives as it was, a cancellation leaves nothing to settl
 does not go on), a new hour is kept and sends it again at that hour, and a new text for the same hour does
 not go out.
 
-**A reminder may still arrive twice, in five ways.** Sending and settling are two steps in two systems,
+**A reminder may still arrive twice, in six ways.** Sending and settling are two steps in two systems,
 so delivery is at least once:
 
 1. **The process dies** (``kill -9``, power) between the send and the settle.
@@ -20,6 +20,9 @@ so delivery is at least once:
    Only the worker that sent it remembers that it did (``event=reminder_unsettled``).
 5. **The settle is late.** ``mark_sent`` lands after the claim has ended, and another worker has already
    been handed the row.
+6. **A failed try is written late.** ``bump_attempt`` or ``release`` lands after the claim has ended, while
+   another worker is sending the row, and ends the claim of THAT worker: a third pass is handed the row. A
+   store that writes who claimed, and lets nobody else end the claim, closes it.
 
 Every other way is closed here, and each has a test:
 

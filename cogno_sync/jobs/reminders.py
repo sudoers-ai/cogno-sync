@@ -64,7 +64,10 @@ class WallClock:
 
     def to_wall(self, when: datetime) -> datetime:
         """An aware instant as this clock reads it, naive. A naive value is already a reading of this
-        clock and comes back as it is."""
+        clock and comes back as it is.
+
+        On the night on which an hour happens twice, the two instants read the same, and what is due at that
+        reading goes out at the first: up to one hour early for whoever meant the second."""
         return when if when.tzinfo is None else when.astimezone(self.zone()).replace(tzinfo=None)
 
     def to_instant(self, wall: datetime) -> datetime:
@@ -308,7 +311,8 @@ class ReminderStore(Protocol):
     async def mark_abandoned(self, reminder_id: str, due_at: datetime, error: str) -> bool: ...
     async def mark_rehearsed(self, reminder_id: str, due_at: datetime) -> bool: ...
     # A failed try: one more in `attempts` (returned), and the row goes back to the queue. Hold it for
-    # a while first, or several workers spend all the attempts within seconds.
+    # a while first, or several workers spend all the attempts within seconds. It and `release` end the claim
+    # of whoever calls, never the one of another worker: write who claimed, and compare.
     async def bump_attempt(self, reminder_id: str, due_at: datetime) -> int: ...
     async def note_doubt(self, reminder_id: str, due_at: datetime, channel: str) -> bool: ...
     # An occurrence of a repeating task has ended: the row becomes the NEXT one (pending, no attempts, no
