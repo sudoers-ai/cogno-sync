@@ -10,7 +10,9 @@ says which end it was: delivered, abandoned after too many failures, or only reh
 ``sent`` alone cannot tell a message that arrived from one that was given up on.
 
 **``due_at`` is a wall clock**, naive, in ONE declared zone: the one of :class:`WallClock`. Nothing
-reads the zone of the process, which changes with the machine and with how it was started.
+reads the zone of the process, which changes with the machine and with how it was started. It is the one
+form accepted (:func:`wall_hour`): ``add`` raises for an hour that carries a zone, and for none. One such
+row compares with nothing, so the pass that meets it fails, and so does every reminder of every tenant.
 """
 
 from __future__ import annotations
@@ -69,6 +71,15 @@ class WallClock:
         """The opposite: a naive reading of this clock with its zone put back, for a document that
         leaves the system (a calendar file with no zone is read in the zone of whoever opens it)."""
         return wall.replace(tzinfo=self.zone())
+
+
+def wall_hour(value: object) -> datetime:
+    """``value``, when it is what ``due_at`` may be: a ``datetime`` with NO ``tzinfo``. Anything else is a
+    ``ValueError`` that does not repeat it. Every store asks before it writes. An aware instant becomes
+    one with :meth:`WallClock.to_wall`."""
+    if isinstance(value, datetime) and value.tzinfo is None:
+        return value
+    raise ValueError("due_at must be a datetime with no time zone, as WallClock.to_wall gives it")
 
 
 # ── what kind of row it is ───────────────────────────────────────────────────────────────
@@ -180,7 +191,7 @@ class Reminder:
 
     reminder_id: str
     tenant_id: str
-    due_at: datetime           # naive, in the zone of the WallClock; sent once now >= due_at
+    due_at: datetime           # naive (see `wall_hour`), in the zone of the WallClock; sent once now >= due_at
     recipient: str             # an e-mail address or the person's id on a channel
     summary: str               # the text
     start_at: Optional[datetime] = None    # when the appointment starts (naive, same zone)
@@ -240,7 +251,7 @@ class OwnedByAnotherTenant(ValueError):
 # ── the store ────────────────────────────────────────────────────────────────────────────
 @runtime_checkable
 class ReminderStore(Protocol):
-    """Where the rows live. Five guarantees make a second message, or another tenant's, impossible to
+    """Where the rows live. These guarantees make a second message, or another tenant's, impossible to
     cause from here; an adapter that skips one of them has it back.
 
     * **``due`` CLAIMS what it returns**, atomically: no other caller, in this process or another, is
@@ -254,6 +265,7 @@ class ReminderStore(Protocol):
       the next occurrence of the same task (:func:`is_next_occurrence`) starts the row afresh, pending
       and with no trace of the last one. Any other ``add`` over a row that ended sends nothing, and is
       SAID (``event=reminder_add_ignored``).
+    * **``add`` takes ``due_at`` in one form** (:func:`wall_hour`) and raises for any other.
     * **``add`` never changes the TENANT of a row.** An id that belongs to another one is an error
       (:class:`OwnedByAnotherTenant`) and nothing is written. In SQL the condition is part of the upsert.
     * **``get`` and ``cancel`` take the tenant.** It is required, and an empty one finds nothing.
@@ -314,6 +326,7 @@ class InMemoryReminderStore:
         self._put(existing, reminder)
 
     def _put(self, existing: "Optional[Reminder]", reminder: Reminder) -> None:
+        wall_hour(reminder.due_at)
         if existing is not None and is_next_occurrence(existing, reminder):
             # Often a copy of the occurrence that has just ended, so its end is not taken from it.
             reminder.sent, reminder.status, reminder.delivered_at = False, STATUS_PENDING, None

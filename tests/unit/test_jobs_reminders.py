@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -222,6 +223,28 @@ async def test_an_add_over_a_row_that_ended_is_ignored_and_said(ended, again, ca
     assert await store.due(NOON + timedelta(days=9)) == []
     assert "event=reminder_add_ignored id=r1 tenant=acme status=delivered" in caplog.text
     assert len(caplog.records) == 1 and "hello" not in caplog.text
+
+
+@pytest.mark.parametrize("store", [InMemoryReminderStore, UnguardedReminderStore])
+@pytest.mark.parametrize("bad", [
+    NOON.replace(tzinfo=timezone.utc), NOON.replace(tzinfo=ZoneInfo("Asia/Tokyo")), None, NOON.date(),
+    "2031-05-06 12:00", 0,
+], ids=["utc", "zone", "none", "date", "text", "number"])
+async def test_an_hour_in_any_other_form_is_refused_when_it_is_added(bad, store):
+    """Kept, it would raise in ``due`` for as long as it is there: nobody of any tenant is sent anything."""
+    kept = store()
+    await kept.add(row("good"))
+    with pytest.raises(ValueError, match="due_at must be a datetime with no time zone") as err:
+        await kept.add(row("bad", due=bad))
+    assert "2031" not in str(err.value)
+    with pytest.raises(ValueError):
+        await kept.add(row("good", due=bad))
+    assert [(r.reminder_id, r.due_at) for r in await kept.due(NOON)] == [("good", NOON)]
+
+
+def test_an_aware_instant_becomes_an_hour_through_the_clock():
+    instant = datetime(2031, 5, 6, 3, 0, tzinfo=timezone.utc)
+    assert rem.wall_hour(WallClock("Asia/Tokyo").to_wall(instant)) == NOON
 
 
 async def test_an_occurrence_that_has_not_ended_moves_with_what_it_carries():
