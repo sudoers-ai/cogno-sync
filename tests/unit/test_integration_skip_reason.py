@@ -1,4 +1,5 @@
-"""What the real-Redis suite prints when it skips: the address, never the credentials in it."""
+"""What the real-Redis suite prints when it skips, and when a test fails: the address, never the
+credentials in it."""
 
 from __future__ import annotations
 
@@ -49,3 +50,13 @@ def test_the_skip_reason_itself_carries_no_credential(conftest, monkeypatch):
     with pytest.raises(pytest.skip.Exception) as skipped:
         conftest.redis_url.__wrapped__()
     assert str(skipped.value) == "no reachable Redis at redis://cache.example:6380"
+
+
+def test_the_url_a_failed_test_prints_carries_no_credential(conftest, monkeypatch):
+    """A failure report writes the ``repr`` of every argument of the test, and the URL is one."""
+    url = f"redis://default:{SECRET}@cache.example:6380/4"
+    monkeypatch.setattr(conftest, "REDIS_URL", url)
+    monkeypatch.setattr(conftest, "_reachable", lambda url: True)
+    given = conftest.redis_url.__wrapped__()
+    assert given == url, "a client still gets all of it"
+    assert repr(given) == "'redis://cache.example:6380'"

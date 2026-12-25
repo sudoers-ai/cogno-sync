@@ -61,8 +61,17 @@ the safe default (guard everything). Two notes from operating this:
 ## 4. Read the fail-open signals
 
 Every WARNING in `LOGGING.md` means *a guard you configured is not running right now*. Alert on
-them. `DailyCap.hit` returning `0` is the same statement in a return value — treat it as
-"unknown", let the caller through, and count it.
+them.
+
+`DailyCap.hit` returning `0` is the same statement in a return value. A count starts at `1`, because
+each hit is included in the number it returns, so `0` is never a count: it means the hit could not be
+measured, and it comes with a WARNING (`event=daily_cap_error`). Any failure of `RedisDailyCap` gives
+it: Redis is away, the key holds something that is not a number, the user may not run the script, the
+server is a read-only replica. Treat it as *not measured*, let the caller through and count the
+warning. Never read it, or show it, as "no use yet".
+
+The Redis user of `RedisDailyCap` needs `EVAL`, `INCR`, `PTTL` and `EXPIRE` on its keys. Without one
+of them the ceiling measures nothing and says so in that line, on every hit.
 
 Two lines of `cogno_sync.asgi` are not in that class: `event=rate_limited` and
 `event=request_body_too_large` say that a guard RAN and refused a request.

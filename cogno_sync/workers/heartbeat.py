@@ -52,6 +52,11 @@ def heartbeat_path(name: str) -> str:
     return os.path.join(state_dir(), f"cogno-worker-{name}.json")
 
 
+def _errno(exc: OSError) -> "Optional[int]":
+    """The system's error number, or ``None``: whoever builds an ``OSError`` may put a text there."""
+    return exc.errno if type(exc.errno) is int else None
+
+
 class Heartbeat:
     """Writes one worker's liveness file. Cheap enough to call on every beat."""
 
@@ -82,7 +87,7 @@ class Heartbeat:
                 self._warned = True
                 log.warning("event=worker_heartbeat_unwritable worker=%s path=%s error=%s errno=%s — "
                             "the loop keeps running; status will report this worker as missing",
-                            self.name, path, type(exc).__name__, exc.errno)
+                            self.name, path, type(exc).__name__, _errno(exc))
             return None
         log.info("event=worker_heartbeat worker=%s pid=%d passes=%d uptime_s=%.0f note=%s",
                  self.name, payload["pid"], passes, payload["uptime_s"], note)

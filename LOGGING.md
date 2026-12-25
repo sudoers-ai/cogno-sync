@@ -52,7 +52,8 @@ raises instead of failing open, so the line that says "not limiting right now" i
 `error=` is the exception's CLASS (`error=ConnectionError`), in every line of this library. Its text
 is not logged and is not in any argument of the record: a client's error can quote the address it
 dialled, the credentials in it or the command it was sending. `worker_heartbeat_unwritable` adds the
-system's error number (`errno=13`). `tests/unit/test_no_foreign_text_in_logs.py` holds the rule for
+system's error number (`errno=13`), and `errno=None` when what the exception holds there is not a
+number. `tests/unit/test_no_foreign_text_in_logs.py` holds the rule for
 every log call and every `raise` of the package.
 
 ## What gets logged
@@ -67,7 +68,7 @@ every log call and every `raise` of the package.
 | `cogno_sync.ratelimit` | `event=ratelimit_error` | the limiter is not limiting right now |
 | `cogno_sync.idempotency` | `event=claim_store_unavailable` | duplicates are not being caught right now |
 | | `event=claim_release_failed` | a claim will expire by TTL rather than be released |
-| `cogno_sync.daily_cap` | `event=daily_cap_error` | the ceiling is not counting right now |
+| `cogno_sync.daily_cap` | `event=daily_cap_error` | the ceiling is not counting right now: this hit was not measured, and `hit` returned 0 |
 | `cogno_sync.asgi` | `event=rate_limited` | a request was answered 429 (INFO-shaped, kept at WARNING so it is visible without turning INFO on for the hot path) |
 | | `event=request_body_too_large` | `read_bounded` / `capped_body_route` answered 413: the body passed the ceiling of that `door` (`limit` in bytes) |
 | | `event=request_body_timeout` | INFO — `read_bounded` answered 408: the body did not arrive within `wait_s`, or the client left (`left=True`). From `capped_body_route`, which has no deadline, only the second |

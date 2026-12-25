@@ -34,6 +34,14 @@ def where(url: str) -> str:
     return f"{parts.scheme}://{host}:{port or 6379}"
 
 
+class Address(str):
+    """The URL, whole, for a client. pytest prints the ``repr`` of a failed test's arguments, so that
+    is what :func:`where` lets out."""
+
+    def __repr__(self) -> str:
+        return repr(where(self))
+
+
 def _reachable(url: str) -> bool:
     async def ping() -> bool:
         from redis.asyncio import Redis
@@ -58,4 +66,4 @@ def redis_url() -> str:
         pytest.skip("set COGNO_TEST_REDIS_URL to run the real-Redis suite")
     if not _reachable(REDIS_URL):
         pytest.skip(f"no reachable Redis at {where(REDIS_URL)}")
-    return REDIS_URL
+    return Address(REDIS_URL)

@@ -63,20 +63,23 @@ def test_both_caps_satisfy_the_port():
 # ── RedisDailyCap (a modelled server) ────────────────────────────────────────────────
 class _Redis:
     """The counters and the expiries of one server, on a clock the test moves, and a client that can
-    lose the connection: command number ``n`` never arrives when ``n`` is in ``lost``.
+    lose the connection: command number ``n`` never arrives when ``n`` is in ``lost``. ``refused``
+    is a command its user has no right to.
 
     ``eval`` RUNS the script it is handed. The few Lua forms the script is written in read as Python
     after four substitutions, so the shipped text is what these tests exercise: take the ``EXPIRE``
     out of it, or its condition, and they fail."""
 
-    def __init__(self, *, lost: "set[int] | None" = None) -> None:
+    def __init__(self, *, lost: "set[int] | None" = None, refused: str = "") -> None:
         self.now = 0
         self.counts: dict[str, int] = {}
         self.expires_at: dict[str, int] = {}
         self.sent = 0
-        self._lost = lost or set()
+        self._lost, self._refused = lost or set(), refused
 
     def call(self, command: str, key: str, *args):
+        if command == self._refused:
+            raise PermissionError(f"this user has no permissions to run {command}")
         if self.expires_at.get(key, self.now + 1) <= self.now:
             del self.counts[key], self.expires_at[key]
         if command == "INCR":
@@ -199,6 +202,31 @@ async def test_the_key_prefix_is_configurable():
     await RedisDailyCap(redis, key_prefix="").hit("app:2026-01-01:ip")
     assert list(redis.counts) == ["app:2026-01-01:ip"], (
         "an empty prefix leaves a caller's own keyspace untouched")
+
+
+@pytest.mark.asyncio
+async def test_a_refused_PTTL_leaves_no_counter_behind():
+    """A script stops where a command is refused, and what it wrote stays written: a count made
+    before the refusal would be a counter with no expiry."""
+    redis = _Redis(refused="PTTL")
+    assert await RedisDailyCap(redis).hit("ip") == 0
+    assert redis.counts == {}
+
+
+@pytest.mark.parametrize("ttl", [0, 0.5, 0.999, -1, float("nan"), float("inf"), float("-inf"),
+                                 2**31, 10**30, "", "0.5"])
+def test_an_expiry_that_redis_would_not_hold_is_refused(ttl):
+    """``0.5`` was cut to 0, and ``EXPIRE key 0`` deletes the key: a ceiling that counts 1 for ever."""
+    with pytest.raises(ValueError):
+        RedisDailyCap(_Redis(), ttl_seconds=ttl)
+
+
+@pytest.mark.asyncio
+async def test_the_shortest_expiry_still_counts():
+    redis = _Redis()
+    cap = RedisDailyCap(redis, ttl_seconds=1)
+    assert [await cap.hit("ip"), await cap.hit("ip")] == [1, 2]
+    assert redis.expires_at == {"cogno:cap:ip": 1}
 
 
 def test_redis_cap_requires_client_or_url():
