@@ -168,7 +168,9 @@ def _capped(asked=None) -> FastAPI:
             raise HTTPException(401, "who are you?")
 
     @router.post("/w")
-    async def w(note: Note):
+    async def w(note: Note, request: Request):
+        if asked is not None:
+            asked.append(request.url.path)
         return {"text": note.text}
 
     @router.post("/guarded", dependencies=[Depends(login)])
@@ -188,13 +190,21 @@ async def test_a_model_route_stops_reading_at_the_ceiling():
     assert (status, said) == (413, {"detail": BODY_TOO_LARGE}) and taken <= LIMIT + CHUNK
 
 
-@pytest.mark.parametrize("sent", [[], [b'{"text": "hal']], ids=["at_once", "in_the_middle"])
-async def test_a_client_that_leaves_a_model_route_is_a_408_and_not_an_error(sent, caplog):
+@pytest.mark.parametrize("path", ["/w", "/guarded"])
+@pytest.mark.parametrize("sent", [[], [b'{"text": "hal'], [b'{"text": "all of it"}']],
+                         ids=["at_once", "in_the_middle", "before_the_end_was_said"])
+async def test_a_client_that_leaves_a_model_route_is_a_408_and_not_an_error(sent, path, caplog):
     """Nobody reads the answer. What matters is that the application does not raise: a client that
-    walked away would otherwise be a traceback in the server's log and a 500 in its metrics."""
+    walked away would otherwise be a traceback in the server's log and a 500 in its metrics. And
+    that nothing RAN for it: not the route, not the login in front, even when the bytes that did
+    arrive would have parsed."""
+    ran: "list[str]" = []
+    app = _capped(ran)
     with caplog.at_level(logging.INFO, logger="cogno_sync.asgi"):
-        status, _, said, _ = await _drive(_capped(), chunks=sent, end="leave")
-    assert (status, said) == (408, {"detail": BODY_TOO_SLOW})
+        status, _, said, _ = await _drive(app, path, chunks=sent, end="leave")
+    assert (status, said, ran) == (408, {"detail": BODY_TOO_SLOW}, [])
+    await _drive(app, path, chunks=[b'{"text": "all of it"}'])
+    assert ran == [path], "else the line above proves nothing"
     assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
         ("INFO", "event=request_body_timeout door=notes left=True")]
 
