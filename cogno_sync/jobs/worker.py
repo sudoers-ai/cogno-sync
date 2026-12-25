@@ -1,10 +1,16 @@
 """The pass that sends what is due: claim, send, settle.
 
-**A reminder may still arrive twice, and these are the only ways left.** Sending and settling are two
-steps in two systems, so delivery is at least once:
+**A reminder may still arrive twice, in five ways.** Sending and settling are two steps in two systems,
+so delivery is at least once:
 
-* the process DIES (``kill -9``, power) between the two;
-* the channel delivers and its answer never comes: the send counts as failed, and is tried again.
+1. **The process dies** (``kill -9``, power) between the send and the settle.
+2. **The answer is lost.** The channel delivers, and the sender fails, or is cut at ``max_send_s``: the
+   send counts as failed and is tried again.
+3. **A stop cuts the send.** It takes longer than ``stop_grace_s``, and the message arrives anyway.
+4. **The settle fails, and somebody else claims the row**: another process, or this one after a restart.
+   Only the worker that sent it remembers that it did (``event=reminder_unsettled``).
+5. **The settle is late.** ``mark_sent`` lands after the claim has ended, and another worker has already
+   been handed the row.
 
 Every other way is closed here, and each has a test:
 
@@ -12,8 +18,9 @@ Every other way is closed here, and each has a test:
   not declare it is refused. See :class:`~cogno_sync.jobs.reminders.ReminderStore`.
 * *a slow batch*: a claim that ends while its rows wait would hand them to a second worker. Each send is
   bounded by ``max_send_s``, and none is started that the claim could not outlast.
-* *a restart*: a cancellation lets the reminder in course finish, send and settle, for up to
-  ``stop_grace_s`` seconds. Those behind it are not started.
+* *a restart*: a cancellation gives the send in course ``stop_grace_s`` seconds to answer. One that has
+  answered then has ``settle_grace_s`` MORE to be settled, whatever the send took: a slow channel does
+  not eat the time of the write that keeps it from being sent again. Those behind it are not started.
 * *a store that fails right after a send*: this worker remembers the row, and settles it on the next
   claim without sending it.
 * *your code after a send*: the row is settled BEFORE ``on_sent`` runs, and an error there is only
@@ -71,8 +78,11 @@ class ReminderWorker:
       only way to pass ``max_send_s=None``, a send with no limit.
     * ``rehearsal_as_delivered=True`` writes a rehearsal as a delivery, and counts it in the answer of
       :meth:`tick`. The row then says a person received what nobody sent.
-    * ``stop_grace_s=0`` cuts the reminder in course on a cancellation, and ``unsettled_memory=0``
-      forgets what could not be settled: both may send again.
+    * ``stop_grace_s=0`` cuts the send in course on a cancellation, ``settle_grace_s=0`` cuts the settle
+      that follows one, and ``unsettled_memory=0`` forgets what could not be settled: each may send again.
+
+    A stop takes up to ``stop_grace_s + settle_grace_s`` seconds. Whatever stops this loop (a supervisor,
+    :class:`~cogno_sync.workers.runner.TaskSpawner`) waits longer than that.
     """
 
     def __init__(self, store: Any, sender: Any, *, now_fn: "Callable[[], datetime]", max_attempts: int,
@@ -81,7 +91,7 @@ class ReminderWorker:
                  on_abandoned: "Optional[Callable[[str, dict[str, int]], Awaitable[Any]]]" = None,
                  rehearsal_tenants: "Callable[[], Collection[str]]" = _nobody,
                  rehearse_except: "Collection[str]" = (), digest: "Optional[Digest]" = None,
-                 stop_grace_s: float = 5.0, unsettled_memory: int = 1000,
+                 stop_grace_s: float = 5.0, settle_grace_s: float = 2.0, unsettled_memory: int = 1000,
                  unclaimed_store: bool = False, rehearsal_as_delivered: bool = False,
                  clock: "Callable[[], float]" = time.monotonic) -> None:
         self._store = store
@@ -94,6 +104,7 @@ class ReminderWorker:
         self._rehearse_except = frozenset(rehearse_except)
         self._digest = digest
         self._grace_s = seconds(stop_grace_s, "stop_grace_s", zero_ok=True)
+        self._settle_s = seconds(settle_grace_s, "settle_grace_s", zero_ok=True)
         self._memory = count(unsettled_memory, "unsettled_memory", least=0)
         self._as_delivered = rehearsal_as_delivered is True
         self._clock = clock
@@ -156,7 +167,8 @@ class ReminderWorker:
                             "send does; the rest waits for the next claim", len(rows) - i)
                 break
             rehearse = r.tenant_id in rehearsed and r.kind not in self._rehearse_except
-            delivered += await self._whole(self._deliver(r, key, rehearse, abandoned))
+            left: "asyncio.Future[None]" = asyncio.get_running_loop().create_future()
+            delivered += await self._whole(self._deliver(r, key, rehearse, abandoned, left), left)
         return delivered
 
     def _rehearsals(self) -> "frozenset[str]":
@@ -166,15 +178,19 @@ class ReminderWorker:
             raise TypeError("rehearsal_tenants must answer a collection of tenant ids")
         return frozenset(named)
 
-    async def _whole(self, work: "Coroutine[Any, Any, int]") -> int:
-        """Run one reminder from its send to its settle as a unit a cancellation does not cut in half:
-        it has ``stop_grace_s`` seconds to finish. A second cancellation cuts it at once."""
+    async def _whole(self, work: "Coroutine[Any, Any, int]", left: "asyncio.Future[None]") -> int:
+        """Run one reminder from its send to its settle as a unit a cancellation does not cut in half: the
+        send has ``stop_grace_s`` seconds to answer, and from then on (``left`` is done) the settle has
+        ``settle_grace_s`` of its own. A second cancellation cuts it at once."""
         task = asyncio.ensure_future(work)
         try:
             await asyncio.wait({task})
         except asyncio.CancelledError:      # of the pass: it was asked to stop
-            if self._grace_s and not task.done():
-                await asyncio.wait({task}, timeout=self._grace_s)
+            if self._grace_s and not left.done():
+                first: "set[asyncio.Future[Any]]" = {task, left}
+                await asyncio.wait(first, timeout=self._grace_s, return_when=asyncio.FIRST_COMPLETED)
+            if self._settle_s and left.done():
+                await asyncio.wait({task}, timeout=self._settle_s)
             raise
         finally:
             if not task.done():
@@ -183,9 +199,12 @@ class ReminderWorker:
         return ended(task)
 
     async def _deliver(self, r: Reminder, key: "tuple[str, str, datetime]", rehearse: bool,
-                       abandoned: "dict[str, dict[str, int]]") -> int:
-        """One reminder, from the send to the settle. 1 when it was delivered."""
+                       abandoned: "dict[str, dict[str, int]]", left: "asyncio.Future[None]") -> int:
+        """One reminder, from the send to the settle. 1 when it was delivered. ``left`` is done when there
+        is no send to wait for any more, only what is written after it."""
         due_at, doubt = r.due_at, r.doubt_channel    # as claimed: a store may hand out its own object
+        if key in self._unsettled or rehearse:
+            left.set_result(None)
         if key in self._unsettled:
             await self._settle(r, key)
             return 0
@@ -194,6 +213,7 @@ class ReminderWorker:
                      r.tenant_id, shown(self._digest, r.recipient), len(r.summary or ""))
             return await self._rehearsed(r, key)
         out = await self._send(r)
+        left.set_result(None)
         if out.rehearsed:
             return 0 if out.self_settled else await self._rehearsed(r, key)
         if out.ok:
@@ -234,7 +254,10 @@ class ReminderWorker:
         known as sent, and :meth:`_deliver` only settles it the next time it is claimed."""
         try:
             settled = await apart(None, self._store.mark_sent, r.reminder_id, key[2])
-        except BaseException:
+        except BaseException as exc:
+            log.warning("event=reminder_unsettled id=%s tenant=%s error=%s — sent and not marked: "
+                        "another worker, or this one after a restart, would send it again", r.reminder_id,
+                        r.tenant_id, type(exc).__name__)
             self._unsettled[key] = None
             while len(self._unsettled) > self._memory:
                 self._unsettled.popitem(last=False)

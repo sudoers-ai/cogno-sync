@@ -291,7 +291,7 @@ def test_an_option_asks_the_store_only_for_what_it_uses():
 @pytest.mark.parametrize("over", [
     {"max_send_s": None}, {"max_send_s": 0}, {"max_send_s": float("nan")},
     {"max_send_s": 120.0}, {"max_attempts": 0}, {"max_attempts": float("inf")}, {"max_attempts": None},
-    {"stop_grace_s": -1}, {"stop_grace_s": float("inf")}, {"unsettled_memory": -1}, {"unsettled_memory": 1.5},
+    {"stop_grace_s": -1}, {"stop_grace_s": float("inf")}, {"settle_grace_s": -1}, {"settle_grace_s": None}, {"unsettled_memory": -1}, {"unsettled_memory": 1.5},
 ], ids=lambda o: "-".join(f"{k}={v}" for k, v in o.items()))
 def test_a_number_that_would_mean_no_limit_is_refused(over):
     with pytest.raises(ValueError):
@@ -365,6 +365,54 @@ async def test_without_time_to_finish_it_is_cut_and_stays_queued(grace):
     assert _calls._LEFT == set(), "the send itself was cut, and does not go on behind the stop"
     await asyncio.sleep(0.08)
     assert sender.sent == ["a"] and (await status(store, "a"))[0] == "pending"
+
+
+class Slow(InMemoryReminderStore):
+    """``mark_sent`` takes ``takes`` seconds, and says when it has begun."""
+
+    def __init__(self, takes: float) -> None:
+        super().__init__()
+        self.takes, self.marking = takes, asyncio.Event()
+
+    async def mark_sent(self, reminder_id, due_at):
+        self.marking.set()
+        await asyncio.sleep(self.takes)
+        return await super().mark_sent(reminder_id, due_at)
+
+
+@pytest.mark.parametrize("stopped", ["during the send", "during the settle"])
+async def test_what_was_sent_has_its_own_time_to_be_settled_when_a_stop_comes(stopped):
+    """The settle takes longer than the send was given. It is not cut: that would send it again."""
+    store, going, answer = await filled(store=Slow(0.3)), asyncio.Event(), asyncio.Event()
+
+    async def slow(reminder):
+        going.set()
+        await answer.wait()
+        return SendOutcome(True)
+    task = asyncio.create_task(worker(store, Sender(slow), stop_grace_s=0.1, settle_grace_s=30).tick())
+    await going.wait()
+    if stopped == "during the settle":
+        answer.set()
+        await store.marking.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    answer.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert (await status(store))[0] == "delivered"
+
+
+@pytest.mark.parametrize("own, cut", [(30, False), (0.02, True), (0, True)])
+async def test_the_time_to_settle_does_not_come_from_the_time_to_send_and_it_ends(own, cut, caplog):
+    store, sender = await filled(store=Slow(0.3)), Sender()
+    task = asyncio.create_task(worker(store, sender, stop_grace_s=0, settle_grace_s=own).tick())
+    await store.marking.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    await asyncio.sleep(0)
+    assert (await status(store))[0] == ("pending" if cut else "delivered")
+    assert ("event=reminder_unsettled id=r1 tenant=acme error=CancelledError" in caplog.text) is cut
 
 
 async def test_a_cancelled_pass_calls_nobody_on_its_way_out():
@@ -476,6 +524,49 @@ async def test_a_moved_row_is_a_new_message_even_if_the_old_one_was_not_settled(
     store.down = False
     await store.add(row(due=NOON - timedelta(minutes=5)))
     assert await w.tick() == 1 and sender.sent == ["r1", "r1"]
+
+
+# ── told twice: the ways that are left ───────────────────────────────────────────────────
+
+@pytest.mark.parametrize("way", ["the answer is lost", "a stop cuts the send", "the settle fails", "the settle is late"])
+async def test_a_reminder_arrives_twice_in_the_ways_the_module_names(way, caplog):
+    """What :mod:`cogno_sync.jobs.worker` says it cannot close, so that nobody reads it as closed. The
+    fifth, a process that dies, is the last test of this file."""
+    clock, arrived, twice = Clock(), [], []
+
+    class Store(InMemoryReminderStore):
+        async def mark_sent(self, reminder_id, due_at):
+            if not twice and way == "the settle fails":
+                raise ConnectionError()
+            if not twice and way == "the settle is late":
+                clock.t += 31
+                await second()
+            return await super().mark_sent(reminder_id, due_at)
+    store = await filled(store=Store(lease_s=30, clock=clock))
+
+    async def arrives(reminder):
+        arrived.append(reminder.reminder_id)
+        if not twice and way in ("the answer is lost", "a stop cuts the send"):
+            await asyncio.sleep(60)
+        return SendOutcome(True)
+
+    async def second():
+        twice.append(True)
+        await worker(store, Sender(arrives), clock=clock).tick()
+    first = asyncio.create_task(worker(
+        store, Sender(arrives), clock=clock, stop_grace_s=0.01,
+        max_send_s=0.02 if way == "the answer is lost" else 5).tick())
+    await asyncio.sleep(0)
+    if way == "a stop cuts the send":
+        while not arrived:
+            await asyncio.sleep(0)
+        first.cancel()
+    await asyncio.wait({first})
+    clock.t += 31                                           # its claim ends, and another worker comes
+    if not twice:
+        await second()
+    assert arrived == ["r1", "r1"] and (await status(store))[0] == "delivered"
+    assert ("event=reminder_unsettled" in caplog.text) is (way == "the settle fails")
 
 
 # ── told twice: what runs after the send, and a store that repeats itself ────────────────

@@ -115,6 +115,7 @@ every log call and every `raise` of the package.
 | | `event=reminder_sunk` | INFO — the tenant is rehearsing: nothing left |
 | | `event=reminder_send_failed` | the sender raised, or did not answer within `max_send_s` (`error=TimeoutError`); the row is tried again |
 | | `event=reminder_abandoned` | given up on: `error=` is its class, `permanent=True` when the sender said so, `settled=False` when the row had moved and stays queued |
+| | `event=reminder_unsettled` | the message left and `mark_sent` failed, or was cut by a stop. This worker will only mark it; another one, or this one after a restart, would send it again |
 | | `event=reminder_settle_refused` | the row was moved while it was being sent; it stays queued for its new hour |
 | | `event=reminder_claim_expired` | the batch was slower than its claim: `left=` rows wait for the next one. Frequent: a smaller batch, or a longer lease |
 | | `event=reminder_refused` | ERROR — the store handed over a row with no tenant, one already terminal, or the same one twice (`reason=`); it was not sent |
