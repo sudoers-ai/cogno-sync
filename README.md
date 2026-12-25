@@ -11,8 +11,12 @@ Two things, and the second is newer than the first:
 1. **Coordination between processes**: the four ports in the table below, a lock that fails
    closed, a sliding window, and the skeleton of a background worker.
 2. **The life of one process**: a queue of scheduled jobs and the pass that drains it
-   (`cogno_sync.cron`), and how many turns the process is running right now
-   (`cogno_sync.inflight`), which is what a graceful stop waits on.
+   (`cogno_sync.cron`); how many turns the process is running right now
+   (`cogno_sync.inflight`), which is what a graceful stop waits on; and the drain mode in which it
+   refuses new ones meanwhile (`cogno_sync.drain`).
+
+The second part is what a supervisor reads before it stops a process, so its limit matters: the
+library counts and refuses, and it never waits, signals or kills. The deadline is the supervisor's.
 
 What a job does, which keys and limits apply, and what a person reads are yours.
 
@@ -332,6 +336,45 @@ app.add_middleware(ReleaseTokens, turns=turns)
 - **`None` in both fields means that nobody is counting**, and it is never written as a `0`: a `0` tells
   the supervisor that it may stop the process.
 - **The count is of one process**; add the processes up yourself if you run several.
+
+## Stopping without cutting a turn in half
+
+`cogno_sync.drain` is the mode a process enters before it stops: it refuses new deliveries, the
+channel sends them again later, and they land on the process that replaces it.
+
+```python
+from cogno_sync import drain as drain_mode
+
+drain = drain_mode.Drain(path="/run/app/drain.request",      # the supervisor writes this file
+                         refuse={"chat_a"},                  # ONLY channels that send again
+                         retry_after=30)
+
+# in the route: after the signature is verified, BEFORE the idempotency claim and the count
+if drain.refuses(channel):
+    return Response(status_code=503, headers={"Retry-After": str(drain.retry_after)})
+token = turns.begin()               # no `await` since the question; then as in the section above
+
+health = {"status": "ok", **inflight.health_fields(app.state), **drain_mode.health_fields(drain)}
+```
+
+- **`refuse` is empty by default.** A refused delivery on a channel that does not send it again is a
+  lost message, so list only the channels you have seen do it. The others are accepted during the
+  drain, and the stop waits for them.
+- **The request names one process**, by PID and start time. A file left behind by a stop that died
+  half way never drains the next process, even if it is born with the same PID.
+- **A stop that was killed can be undone**: `drain.clear_stale_request()` removes the file when its
+  writer is gone, and answers `alive` without touching it when a stop is in progress.
+- **Waiting is the supervisor's.** [`examples/graceful_stop.py`](examples/graceful_stop.py) writes
+  the request in one step, reads `draining` back, waits for `inflight` to reach 0 or for its
+  deadline, and treats a missing count as "unknown", never as "idle". It signals the process and takes
+  the request back only when the process is gone.
+- **A supervisor that is interrupted takes its request back too.** SIGTERM and SIGHUP end a program
+  without running any `finally`, so the example handles both and cancels its own wait. Only a SIGKILL
+  leaves the request behind.
+- **One supervisor at a time.** It holds an exclusive `flock` on `<request file>.lock` from before it
+  writes the request until it has removed it, and a second one is refused. Without the lock, the first
+  of two to finish would take back the request of the other. Every program that writes the request
+  must take the same lock; the kernel frees it when its holder ends, and the lock file stays.
 
 ## Install
 

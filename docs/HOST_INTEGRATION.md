@@ -130,7 +130,55 @@ brings to it:
 - **A look at start-up for the jobs that must never stop.** The end of a run and the next one are two
   writes; a process stopped between them leaves no next run. Enqueue one when there is none pending.
 
-## 8. What stays out of the library
+## 8. Stopping a process: the count and the drain
+
+`cogno_sync.inflight` counts the turns a process is running and `cogno_sync.drain` refuses new ones
+while they finish. What a host brings to them:
+
+- **One tracker and one `Drain` per process**, built at start-up. The order in the route that accepts
+  a delivery is: verify it, ask `drain.refuses(channel)`, count it with `turns.begin()`, answer, and
+  only then, in the background task, claim it for idempotency. With an `await` between the
+  question and the count, a supervisor can read 0 while a delivery is being accepted. With the
+  claim before the refusal, the repeat is dropped as a duplicate.
+- **An ASGI middleware that releases the tokens of a request when it is over.** The README has it. A
+  route that raises after `begin()`, an invalid response, a timeout, a client that leaves before the
+  first byte: in each the background task never starts, and its token would be held until the process
+  ends, with every stop waiting its whole deadline.
+- **One token per request, not per message.** The background tasks of one request run in order, and one
+  that raises stops the ones behind it, so those messages would never be answered. One task goes
+  through the messages and catches the error of each. Two tasks never carry the same token.
+- **Every path that runs a turn**, under `turns.turn()` or `turns.carried(token)`: the web chat and
+  the scheduled jobs too, not only the webhooks. Work that may outlive its turn (a task of a `gather`,
+  a worker thread) opens a `turn()` of its own. What is not counted is cut.
+- **The list of channels to refuse**, from a measurement: answer one delivery with `503` and see
+  whether the provider sends it again. Leave a channel out until you have seen it.
+- **The path of the request file**, derived the same way by both sides from something both can see:
+  a fixed directory, or the checkout and the port. An environment variable that exists in the
+  service and not in the shell that restarts it gives two paths, and a drain nobody hears.
+- **The supervisor.** It writes the request (into a temporary file beside it, then a rename: a
+  request read half way names nobody, and a rename does not follow a link somebody left there), reads
+  `draining` back from the health payload (a request that was not heard is a stop with no drain, and
+  it should say so), waits for `inflight` to be 0 up to a deadline, signals the process, waits until
+  it is gone, and only then removes the file. Removed before the signal, it lets the process take
+  one more delivery and die with it. The removal also runs when the supervisor is interrupted: a
+  `finally`, which SIGTERM and SIGHUP skip unless the program handles them; in a shell,
+  `trap 'rm -f "$request"' EXIT` with `trap 'exit 1' HUP INT TERM`. In a shell, a start time is
+  `sed 's/.*) //' /proc/$pid/stat | cut -d' ' -f20`; `examples/graceful_stop.py` does it in Python.
+- **One supervisor at a time**, by an exclusive `flock` on `<request file>.lock`, taken before the
+  request is written (and before the `trap` that removes it) and held until it is gone. In a shell:
+  `exec 9>>"$request.lock"; flock -n 9 || exit 1`. The first of two supervisors to finish would
+  otherwise take back the request of the other. The lock file is never removed. A process that the
+  script starts inherits the descriptor, and the lock with it: start the replacement with `9>&-`, or
+  the next stop is refused for as long as that process lives.
+- **The server's own grace period** after the signal, for the turns the deadline left running. The
+  lock a turn holds must outlive the deadline and that period together.
+- **A door to undo it**, for an operator: `drain.set(False)`, then `drain.clear_stale_request()`.
+  When it answers `alive`, a stop is in progress; say so and change nothing.
+
+Where there is no `/proc` (not Linux), a request is matched by PID alone, and a PID that was used
+again is not detected.
+
+## 9. What stays out of the library
 
 Rates, ceilings, route prefixes, key formats, the message shown to a refused caller, and any
 escalation (a retry, a queue, a human). The primitives answer *may this proceed* and *has this

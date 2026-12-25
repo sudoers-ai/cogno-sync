@@ -12,6 +12,11 @@ an exact "N in the last minute / hour" over two keys, a pure rule with two store
 RAISES, and the caller decides. :mod:`cogno_sync.workers` is the worker skeleton — a Postgres
 singleton lock and a heartbeat file — for processes that run a background loop.
 
+Three modules are about the life of ONE process and are imported from their own names:
+:mod:`cogno_sync.cron` is a queue of scheduled jobs and the pass that drains it,
+:mod:`cogno_sync.inflight` counts the turns the process is running, and :mod:`cogno_sync.drain` is
+the mode in which it refuses new ones while a graceful stop waits for that count to reach 0.
+
 Redis is an optional extra (``cogno-sync[redis]``), imported only when a client is built; the
 ASGI middleware lives in :mod:`cogno_sync.asgi` behind ``cogno-sync[asgi]``. Importing this
 package pulls in neither.

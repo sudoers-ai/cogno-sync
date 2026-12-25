@@ -15,6 +15,15 @@
   token of a request whose task never started. "Nobody counts" is `None`, never `0`. **This widens
   what the library owns**: until now it coordinated processes; it now also owns the count that a
   graceful stop of ONE process waits on.
+- `drain` — the mode a process enters before it stops: `Drain` refuses new deliveries of the channels
+  you list (none by default) while the running turns finish. It is turned on by a switch in memory
+  or by a request file that names the process by PID and start time, so a file left behind never
+  drains the next one. `clear_stale_request` undoes a request whose writer was killed, and logs
+  `event=drain_file_cleared`; a writer that this process may not signal, and cannot see, counts as
+  alive. Channel names compare without case. The path, the channels and the `Retry-After` are
+  parameters. The library never waits and never signals: `examples/graceful_stop.py` is the
+  supervisor's side. It holds an exclusive `flock`, so there is one supervisor at a time, and it takes
+  its request back when a SIGTERM or a SIGHUP interrupts it.
 - `asgi` — a bounded body read for an ASGI application, behind the `[fastapi]` extra:
   `read_bounded` reads a request body under a byte ceiling and an optional deadline and answers
   the refusal itself (`BODY_TOO_LARGE`, `BODY_TOO_SLOW`); `capped_body_route` is a route class that
