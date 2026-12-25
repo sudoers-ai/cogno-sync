@@ -224,6 +224,9 @@ class Reminder:
     # The channel on which an attempt failed WITHOUT saying whether the message arrived. The next
     # attempts use that channel and no other of the person's, so nobody is told on two.
     doubt_channel: str = ""
+    # How many seconds after `due_at` the pass that sends it began. The worker writes it on the row it hands
+    # to the sender, whose text may say so; no store keeps it.
+    late_s: float = 0.0
 
     def __post_init__(self) -> None:
         # One fact in two fields, so they cannot disagree on one object: a terminal `status` is `sent`,
@@ -234,8 +237,9 @@ class Reminder:
             self.status = STATUS_DELIVERED
 
 
-#: What the WORKER writes on a row, through its store. Every other field is what a person asked for.
-WRITTEN_BY_THE_WORKER = frozenset({"sent", "status", "attempts", "delivered_at", "last_error", "doubt_channel"})
+#: What the WORKER writes on a row. Every other field is what a person asked for.
+WRITTEN_BY_THE_WORKER = frozenset({"sent", "status", "attempts", "delivered_at", "last_error", "doubt_channel",
+                                   "late_s"})
 _ASKED_FOR = tuple(f.name for f in fields(Reminder) if f.name not in WRITTEN_BY_THE_WORKER)
 
 

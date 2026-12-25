@@ -283,6 +283,22 @@ message is on its way; that window is the send itself, up to `max_send_s`:
 
 So answer "cancelled" when `cancel` said `True`, and do not promise that nothing arrives in that minute.
 
+### After an outage
+
+Nothing has a window after which it is dropped, and nothing is replayed in a row:
+
+- **A reminder that is not a task is sent, once, however late.** `reminder.late_s` says by how many seconds
+  when the sender is called: the library's senders take `text=`, a function of the reminder, so that your words
+  can say "this was for Tuesday". `event=reminder_sent` and `on_sent` have it too.
+- **A repeating task fires once.** With `tasks=`, the occurrence it missed is sent late only while it is nearer
+  than the next one: back at 08:20, the message of 08:00 goes out; back after a month, or at 21:00, the task
+  waits for its next normal hour, and `event=reminder_occurrence_missed` says so. The next hour is always
+  taken from now.
+- **`every_missed=True`** sends every one of them, one after the other: thirty-one messages for a month of a
+  daily task. Ask for it only when each occurrence is a thing of its own.
+- With no `tasks=` the worker does not know the rule: the row that waited is sent when it is found, at whatever
+  hour that is, and `arm_next(..., now=clock.now())` in your hooks then takes the next hour from now.
+
 ### The five ways a message may still arrive twice
 
 Delivery is at least once. None goes out early, and each one is delivered or given up on with a line that
@@ -303,7 +319,7 @@ If a second message would do harm, give your channel an idempotency key made of 
 - **The rule**: `next_occurrence` is strictly after the instant you give, on the same wall clock, and
   `draw_due` draws a minute inside a window you allowed with `max_jitter_min`.
 - **One `add`, when the task is created**, with the id of its row (`task_reminder_id`),
-  `kind=KIND_SCHEDULED_TASK`, the `task_id` and the first hour. Never a delete and then an insert.
+  `kind=KIND_SCHEDULED_TASK`, the `task_id` and the first hour (`next_occurrence(rule, clock.now())`). Never a delete and then an insert.
 - **The worker does the rest**: `ReminderWorker(..., tasks=your_task_store)`. When an occurrence ends, sent,
   given up on or rehearsed, it writes the next one with `rearm(reminder, after)`, which your store does in
   ONE statement:

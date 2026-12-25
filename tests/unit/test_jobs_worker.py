@@ -258,7 +258,7 @@ class Waits(InMemoryReminderStore):
         return found
 
 
-KEPT_BY_THE_WORKER = {"sent", "status", "attempts", "delivered_at", "last_error", "doubt_channel"}
+KEPT_BY_THE_WORKER = {"sent", "status", "attempts", "delivered_at", "last_error", "doubt_channel", "late_s"}
 
 
 def asked(r):

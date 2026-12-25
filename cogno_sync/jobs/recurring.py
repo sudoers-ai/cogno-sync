@@ -22,6 +22,11 @@ task that is cancelled while its message is being sent does not come back. A pro
 end of one occurrence and that write leaves no next one: when you start, and every hour, ``add`` one for
 each active task that has no pending row.
 
+**After an outage a task is not replayed.** The next hour is taken from now, not from the occurrence that
+ended, so a month down is one row and not thirty. An occurrence that is late is still sent while it is nearer
+than the next one (:func:`is_over`): 08:20 for 08:00, but not on the following morning. After that the task
+waits for its next normal hour. ``every_missed=True`` asks for the other thing.
+
 To cancel a task (or to pause it), change its record FIRST and then ``cancel`` its row. In that order, the
 two together stop it wherever the worker is; a row that was left behind is closed, and not sent.
 """
@@ -192,22 +197,34 @@ def draw_due(rule: TaskRule, planned: datetime, rng: Any) -> datetime:
     return planned + timedelta(minutes=rng.randint(0, rule.jitter_min))
 
 
-async def arm_next(reminders: Any, tasks: Any, ended: "Reminder", *, after: "Optional[datetime]" = None,
-                   rng: Any = random) -> bool:
-    """An occurrence ended: write the one that follows, if the task still goes on. ``True`` when written.
+def is_over(rule: TaskRule, due_at: datetime, now: datetime) -> bool:
+    """Is the occurrence of ``due_at`` so late that the task should wait for its next hour? It is, once the
+    next one is as near to ``now`` as the one that was missed."""
+    return now - due_at >= next_occurrence(rule, now) - now
+
+
+async def arm_next(reminders: Any, tasks: Any, ended: Reminder, *, now: datetime,
+                   after: "Optional[datetime]" = None, every_missed: bool = False,
+                   rng: Any = random) -> "Optional[datetime]":
+    """An occurrence ended: write the one that follows, if the task still goes on, and answer its hour.
+
+    It is the first hour of the rule after ``now`` or after the hour that ended, whichever is later. With
+    ``every_missed=True`` it is always the one after the hour that ended, and a task that was down for a month
+    sends thirty in a row.
 
     A worker with ``tasks=`` calls it. Without that, call it yourself from ``on_sent`` and from the sender's
     ``on_abandoned_row``, and never ``add`` there: an ``add`` brings back a task that was cancelled while its
-    message was being sent. ``after`` is the hour that ended (``ended.due_at``). It writes nothing when the
-    task is not active, when the next hour is past its ``until``, and when the row was cancelled or moved."""
+    message was being sent. ``after`` is the hour that ended (``ended.due_at``). ``None``, and nothing is
+    written, when the task is not active, when the next hour is past its ``until``, and when the row was
+    cancelled or moved."""
     hour = ended.due_at if after is None else after
     task = await tasks.get(ended.task_id, ended.tenant_id)
     if task is None or task.status != STATUS_ACTIVE:
-        return False
-    following = draw_due(task.rule, next_occurrence(task.rule, hour), rng)
+        return None
+    following = draw_due(task.rule, next_occurrence(task.rule, hour if every_missed else max(now, hour)), rng)
     if task.until is not None and following > task.until:
-        return False
-    return bool(await reminders.rearm(replace(ended, due_at=following), hour))
+        return None
+    return following if await reminders.rearm(replace(ended, due_at=following), hour) else None
 
 
 # ── the ids ──────────────────────────────────────────────────────────────────────────────

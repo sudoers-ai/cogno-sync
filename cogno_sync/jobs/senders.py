@@ -6,6 +6,8 @@ e-mail, and :class:`LoggingReminderSender` sends nothing and says so.
 
 The transport is yours: a channel is any object with ``send(recipient, message)`` whose answer has
 ``ok`` and ``error``, and ``message`` is the function that turns a text into what that channel takes.
+``text`` is the function that says a reminder in words, its ``summary`` by default: a reminder that waited
+for an outage to end is sent late, and ``reminder.late_s`` is there for your text to say it.
 
 **No sender lets a channel's own words out.** The text of a failure may quote a URL with a token in it,
 so a failure becomes one of :data:`~cogno_sync.jobs.reminders.VALID_REMINDER_ERRORS`, and a log line
@@ -133,12 +135,17 @@ def shown(digest: "Optional[Digest]", value: object) -> str:
 SaidOutside = Callable[..., Awaitable[Any]]
 
 
+def _summary(reminder: Reminder) -> str:
+    return reminder.summary
+
+
 class _OnChannel:
     """What the two channel senders share: one send, its outcome, and the note after it."""
 
     def __init__(self, message: "Callable[[str], Any]", said_outside: "Optional[SaidOutside]",
-                 note_timeout_s: "Optional[float]") -> None:
+                 note_timeout_s: "Optional[float]", text: "Callable[[Reminder], str]" = _summary) -> None:
         self._message = message
+        self._text = text
         self._said_outside = said_outside
         self._note_timeout_s = (None if note_timeout_s is None
                                 else seconds(note_timeout_s, "note_timeout_s"))
@@ -152,7 +159,7 @@ class _OnChannel:
     async def _through(self, channel: Any, provider: str, reminder: Reminder,
                        report: "Optional[list[Any]]" = None) -> SendOutcome:
         try:
-            res = await channel.send(reminder.recipient, self._message(reminder.summary))
+            res = await channel.send(reminder.recipient, self._message(self._text(reminder)))
         except Exception as exc:
             if report is None:
                 raise
@@ -182,9 +189,9 @@ class ChannelReminderSender(_OnChannel):
     """Every reminder through ONE channel. For a deployment of one tenant with one channel."""
 
     def __init__(self, channel: Any, *, message: "Callable[[str], Any]",
-                 said_outside: "Optional[SaidOutside]" = None,
-                 note_timeout_s: "Optional[float]" = 5.0) -> None:
-        super().__init__(message, said_outside, note_timeout_s)
+                 said_outside: "Optional[SaidOutside]" = None, note_timeout_s: "Optional[float]" = 5.0,
+                 text: "Callable[[Reminder], str]" = _summary) -> None:
+        super().__init__(message, said_outside, note_timeout_s, text)
         self._channel = channel
 
     async def send_outcome(self, reminder: Reminder) -> SendOutcome:
@@ -230,8 +237,9 @@ class RoutingReminderSender(_OnChannel):
     def __init__(self, registry: ChannelRegistry, directory: "Optional[Directory]" = None, *,
                  message: "Callable[[str], Any]", said_outside: "Optional[SaidOutside]" = None,
                  note_timeout_s: "Optional[float]" = 5.0, reach: "Optional[Reach]" = None,
-                 first_channel_fallback: bool = False) -> None:
-        super().__init__(message, said_outside, note_timeout_s)
+                 first_channel_fallback: bool = False,
+                 text: "Callable[[Reminder], str]" = _summary) -> None:
+        super().__init__(message, said_outside, note_timeout_s, text)
         self._first = first_channel_fallback is True
         if directory is None and not self._first:
             raise ValueError("with no directory nothing says which channel a person is on")
@@ -312,7 +320,8 @@ class EmailReminderSender:
 
     def __init__(self, mailer: ReminderMailer, *, clock: WallClock, subject: str,
                  duration_minutes: "Union[int, float]", organizer_email: str, organizer_name: str = "",
-                 with_event: bool = True) -> None:
+                 with_event: bool = True, text: "Callable[[Reminder], str]" = _summary) -> None:
+        self._text = text
         self._mailer = mailer
         self._clock = clock
         self._subject = subject
@@ -333,7 +342,7 @@ class EmailReminderSender:
             event = self._mailer.event(
                 uid=reminder.reminder_id, summary=reminder.summary, dtstart=start,
                 dtend=start + self._length, attendees=to, location=reminder.location, **self._organizer)
-        out = await self._mailer.deliver(to, self._subject, reminder.summary, event)
+        out = await self._mailer.deliver(to, self._subject, self._text(reminder), event)
         return SendOutcome(True) if out.ok else SendOutcome(False, error_class(out.error))
 
 

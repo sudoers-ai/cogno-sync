@@ -53,7 +53,7 @@ from typing import Any, Awaitable, Callable, Collection, Coroutine, Mapping, Opt
 
 from cogno_sync._numbers import count, seconds
 from cogno_sync.jobs._calls import apart, ended, followed, hook, leave
-from cogno_sync.jobs.recurring import STATUS_ACTIVE, arm_next
+from cogno_sync.jobs.recurring import STATUS_ACTIVE, arm_next, is_over
 from cogno_sync.jobs.reminders import ERROR_OTHER, KIND_SCHEDULED_TASK, Reminder, asked_for, error_class
 from cogno_sync.jobs.senders import Digest, SendOutcome, classify_send_exception, shown
 from cogno_sync.workers.heartbeat import watched
@@ -88,7 +88,10 @@ class ReminderWorker:
     ``tasks``, the :class:`~cogno_sync.jobs.recurring.ScheduledTaskStore`, is what makes repeating tasks go
     on: when an occurrence ends, however it ended, the worker writes the next one
     (:func:`~cogno_sync.jobs.recurring.arm_next`). It also asks it before each occurrence, and one whose task
-    is not active is closed without sending. A row with a ``task_id`` it does not hold is such a one.
+    is not active is closed without sending. A row with a ``task_id`` it does not hold is such a one. After an
+    outage a task fires ONCE, at its next normal hour (or right away, while the hour it missed is the nearer
+    of the two); a reminder that is not a task is always sent, however late, with ``reminder.late_s`` for the
+    sender to say so.
 
     What the application may be told:
 
@@ -110,11 +113,13 @@ class ReminderWorker:
     ``rehearsed``. It is read before anything is claimed, and when it raises nothing is sent.
     ``rehearse_except`` lists the kinds whose sender rehearses on its own.
 
-    Three options undo a protection, and each is armed only by its own value:
+    Four options undo a protection, and each is armed only by its own value:
 
     * ``unclaimed_store=True`` accepts a store whose ``due`` does not say how long it claims for.
       **Unsafe with two workers**, in one process or in several: both send every row. It is also the
       only way to pass ``max_send_s=None``, a send with no limit.
+    * ``every_missed=True`` sends every occurrence that an outage missed, one after the other: thirty-one
+      messages for a month of a daily task.
     * ``rehearsal_as_delivered=True`` writes a rehearsal as a delivery, and counts it in the answer of
       :meth:`tick`. The row then says a person received what nobody sent.
     * ``stop_grace_s=0`` cuts the send in course on a cancellation, ``settle_grace_s=0`` cuts the settle
@@ -133,6 +138,7 @@ class ReminderWorker:
                  hook_timeout_s: float = 10.0, stop_grace_s: float = 5.0, settle_grace_s: float = 2.0,
                  unsettled_memory: int = 1000,
                  unclaimed_store: bool = False, rehearsal_as_delivered: bool = False,
+                 every_missed: bool = False,
                  clock: "Callable[[], float]" = time.monotonic) -> None:
         self._store = store
         self._sender = sender
@@ -151,6 +157,7 @@ class ReminderWorker:
         self._settle_s = seconds(settle_grace_s, "settle_grace_s", zero_ok=True)
         self._memory = count(unsettled_memory, "unsettled_memory", least=0)
         self._as_delivered = rehearsal_as_delivered is True
+        self._every_missed = every_missed is True
         self._clock = clock
         #: What was sent and could not be settled, oldest first.
         self._unsettled: "OrderedDict[tuple[str, str, datetime], None]" = OrderedDict()
@@ -221,17 +228,18 @@ class ReminderWorker:
             seen.add(key)
             try:
                 if key not in self._unsettled:      # one that left is only settled
-                    there = await apart(None, self._look, r, key, claimed, until)
+                    there = await apart(None, self._look, r, key, claimed, until, now)
                     if there is None:
                         continue
                     r = there
+                    r.late_s = max(0.0, (now - key[2]).total_seconds())
                 if self._max_send_s is not None and until - self._clock() <= self._max_send_s:
                     log.warning("event=reminder_claim_expired left=%d — the claim could end before the next "
                                 "send does; the rest waits for the next claim", len(rows) - i)
                     break
                 rehearse = r.tenant_id in rehearsed and r.kind not in self._rehearse_except
                 left: "asyncio.Future[None]" = asyncio.get_running_loop().create_future()
-                delivered += await self._whole(self._deliver(r, key, rehearse, abandoned, left), left)
+                delivered += await self._whole(self._deliver(r, key, now, rehearse, abandoned, left), left)
             except Exception as exc:  # noqa: BLE001 — only the store raises here; raised again below
                 log.error("event=reminder_store_failed id=%s tenant=%s error=%s — this row goes last from now "
                           "on", r.reminder_id, r.tenant_id, type(exc).__name__)
@@ -263,19 +271,30 @@ class ReminderWorker:
     def _of_task(self, r: Reminder) -> bool:
         return self._tasks is not None and r.kind == KIND_SCHEDULED_TASK and bool(r.task_id)
 
-    async def _go_on(self, r: Reminder, key: "tuple[str, str, datetime]") -> None:
+    async def _go_on(self, r: Reminder, key: "tuple[str, str, datetime]", now: datetime) -> "Optional[datetime]":
         """This occurrence is over: the row becomes the next one, unless its task ended or the row moved."""
-        if self._of_task(r):
-            await arm_next(self._store, self._tasks, r, after=key[2])
+        if not self._of_task(r):
+            return None
+        return await arm_next(self._store, self._tasks, r, after=key[2], now=now,
+                              every_missed=self._every_missed)
 
     async def _look(self, was: Reminder, key: "tuple[str, str, datetime]", claimed: "tuple[object, ...]",
-                    until: float) -> "Optional[Reminder]":
+                    until: float, now: datetime) -> "Optional[Reminder]":
         """The row as the store has it now, or ``None`` when it is not the message that was claimed: it is
         then not sent, and one that is still pending goes back to the queue."""
         tenant_id, reminder_id, due_at = key
         if self._of_task(was):
             task = await self._tasks.get(was.task_id, tenant_id)
-            if task is None or task.status != STATUS_ACTIVE:
+            goes_on = task is not None and task.status == STATUS_ACTIVE
+            if goes_on and not self._every_missed and is_over(task.rule, due_at, now):
+                following = await self._go_on(was, key, now)
+                if following is not None:
+                    log.warning("event=reminder_occurrence_missed id=%s tenant=%s due_at=%s next=%s — too late "
+                                "to be sent; the task waits for its next hour", reminder_id, tenant_id,
+                                due_at.isoformat(), following.isoformat())
+                    return None
+                goes_on = False         # it was past its last day, or the row was cancelled or moved just now
+            if not goes_on:
                 # Its row was left behind, or a sweep wrote it at the moment the task was cancelled. It is
                 # closed and not deleted: whoever resumes the task at this moment arms a later hour.
                 await self._store.mark_abandoned(reminder_id, due_at, ERROR_OTHER)
@@ -330,7 +349,7 @@ class ReminderWorker:
             leave(task)
         return ended(task)
 
-    async def _deliver(self, r: Reminder, key: "tuple[str, str, datetime]", rehearse: bool,
+    async def _deliver(self, r: Reminder, key: "tuple[str, str, datetime]", now: datetime, rehearse: bool,
                        abandoned: "dict[str, dict[str, int]]", left: "asyncio.Future[None]") -> int:
         """One reminder, from the send to the settle. 1 when it was delivered. ``left`` is done when there
         is no send to wait for any more, only what is written after it."""
@@ -339,27 +358,27 @@ class ReminderWorker:
             left.set_result(None)
         if key in self._unsettled:
             await self._settle(r, key)
-            await self._go_on(r, key)
+            await self._go_on(r, key, now)
             return 0
         if rehearse:
             log.info("event=reminder_sunk reminder_id=%s tenant=%s to_sha=%s chars=%d", r.reminder_id,
                      r.tenant_id, shown(self._digest, r.recipient), len(r.summary or ""))
-            return await self._rehearsed(r, key, False)
+            return await self._rehearsed(r, key, now, False)
         out = await self._send(r)
         left.set_result(None)
         if out.rehearsed:
-            return await self._rehearsed(r, key, out.self_settled)
+            return await self._rehearsed(r, key, now, out.self_settled)
         if out.ok:
-            await self._delivered(r, key, out.self_settled)
+            await self._delivered(r, key, now, out.self_settled)
             return 1
         if out.permanent:
-            await self._abandon(r, key, out, r.attempts, abandoned)
+            await self._abandon(r, key, now, out, r.attempts, abandoned)
             return 0
         if r.doubt_channel and r.doubt_channel != doubt:
             await self._store.note_doubt(r.reminder_id, due_at, r.doubt_channel)   # before the row goes back
         attempts = await self._store.bump_attempt(r.reminder_id, due_at)
         if attempts >= self._max_attempts:
-            await self._abandon(r, key, out, attempts, abandoned)
+            await self._abandon(r, key, now, out, attempts, abandoned)
         return 0
 
     async def _send(self, r: Reminder) -> SendOutcome:
@@ -400,12 +419,13 @@ class ReminderWorker:
             log.warning("event=reminder_settle_refused id=%s sent_for=%s — the row moved since it was "
                         "claimed; it stays queued for its new hour", r.reminder_id, key[2])
 
-    async def _delivered(self, r: Reminder, key: "tuple[str, str, datetime]", self_settled: bool) -> None:
+    async def _delivered(self, r: Reminder, key: "tuple[str, str, datetime]", now: datetime,
+                         self_settled: bool) -> None:
         failure: "Optional[Exception]" = None
         try:
             if not self_settled:
                 await self._settle(r, key)
-            await self._go_on(r, key)
+            await self._go_on(r, key, now)
         except Exception as exc:  # noqa: BLE001 — raised below: the message is out, and is counted
             failure = exc
         counted = False
@@ -415,22 +435,23 @@ class ReminderWorker:
             except Exception as exc:  # noqa: BLE001 — a meter is never why a person is told twice
                 log.warning("event=reminder_on_sent_failed id=%s error=%s", r.reminder_id,
                             type(exc).__name__)
-        log.info("event=reminder_sent reminder_id=%s tenant=%s due_at=%s counted=%s", r.reminder_id,
-                 r.tenant_id, key[2].isoformat(), counted)
+        log.info("event=reminder_sent reminder_id=%s tenant=%s due_at=%s counted=%s late_s=%.0f",
+                 r.reminder_id, r.tenant_id, key[2].isoformat(), counted, r.late_s)
         if failure is not None:
             raise failure
 
-    async def _rehearsed(self, r: Reminder, key: "tuple[str, str, datetime]", self_settled: bool) -> int:
+    async def _rehearsed(self, r: Reminder, key: "tuple[str, str, datetime]", now: datetime,
+                         self_settled: bool) -> int:
         if self._as_delivered and not self_settled:
             await self._settle(r, key)
         elif not self_settled and not await self._store.mark_rehearsed(r.reminder_id, key[2]):
             log.warning("event=reminder_settle_refused id=%s sent_for=%s — the row moved since it was "
                         "claimed; it stays queued for its new hour", r.reminder_id, key[2])
-        await self._go_on(r, key)
+        await self._go_on(r, key, now)
         return int(self._as_delivered and not self_settled)
 
-    async def _abandon(self, r: Reminder, key: "tuple[str, str, datetime]", out: SendOutcome, attempts: int,
-                       abandoned: "dict[str, dict[str, int]]") -> None:
+    async def _abandon(self, r: Reminder, key: "tuple[str, str, datetime]", now: datetime, out: SendOutcome,
+                       attempts: int, abandoned: "dict[str, dict[str, int]]") -> None:
         """Give up on a row. Whoever asked for it is told only when the give-up was WRITTEN: a refused one
         is a row that moved, or that somebody else delivered."""
         settled = bool(await self._store.mark_abandoned(r.reminder_id, key[2], out.error))
@@ -441,7 +462,7 @@ class ReminderWorker:
             return
         failure: "Optional[Exception]" = None
         try:
-            await self._go_on(r, key)
+            await self._go_on(r, key, now)
         except Exception as exc:  # noqa: BLE001 — raised below: whoever asked for it is still told
             failure = exc
         per_class = abandoned.setdefault(r.tenant_id, {})
