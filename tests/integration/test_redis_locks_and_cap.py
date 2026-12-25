@@ -125,15 +125,18 @@ async def test_a_user_that_may_not_run_the_script_measures_nothing_and_leaves_no
 
     key, user, password = uuid.uuid4().hex, f"synctest-{uuid.uuid4().hex}", uuid.uuid4().hex
     admin = client_from_url(redis_url)
+    try:
+        await admin.execute_command("ACL", "SETUSER", user, "on", f">{password}", "~*", "+@all",
+                                    f"-{command}")
+    except (NoPermissionError, ResponseError):
+        # Before the ``try`` below, whose ``finally`` deletes the user: a server that cannot create one
+        # refuses to delete it too, and that error would take the place of the skip.
+        await admin.aclose()
+        pytest.skip("this server does not let the test create a user (ACL SETUSER)")
     at = admin.connection_pool.connection_kwargs
     limited = Redis(host=at["host"], port=at["port"], db=at.get("db", 0),
                     username=user, password=password)
     try:
-        try:
-            await admin.execute_command("ACL", "SETUSER", user, "on", f">{password}", "~*", "+@all",
-                                        f"-{command}")
-        except (NoPermissionError, ResponseError):
-            pytest.skip("this server does not let the test create a user (ACL SETUSER)")
         assert await RedisDailyCap(limited, key_prefix=CAP_PREFIX).hit(key) == 0
         assert "event=daily_cap_error" in caplog.text
         assert await admin.exists(f"{CAP_PREFIX}{key}") == 0

@@ -30,6 +30,9 @@
 - **`RedisDailyCap` refuses a `ttl_seconds` below 1, or above 2147483647, with a `ValueError`.** A
   fraction such as `0.5` became `EXPIRE key 0`, which deletes the key: every hit was counted as the
   first and nothing said so.
+- The real-Redis suite skips the case that needs a user of its own on a server that cannot create one
+  (no `ACL` before Redis 6, or a client without the right to it). It failed there: deleting the user
+  that was never created raised in place of the skip.
 
 ### Added
 

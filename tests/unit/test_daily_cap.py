@@ -229,6 +229,13 @@ async def test_the_shortest_expiry_still_counts():
     assert redis.expires_at == {"cogno:cap:ip": 1}
 
 
+@pytest.mark.asyncio
+async def test_the_longest_expiry_is_taken_and_reaches_redis_whole():
+    redis = _Redis()
+    assert await RedisDailyCap(redis, ttl_seconds=2147483647).hit("ip") == 1
+    assert redis.expires_at == {"cogno:cap:ip": 2147483647}
+
+
 def test_redis_cap_requires_client_or_url():
     with pytest.raises(ValueError):
         RedisDailyCap()
