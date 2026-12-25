@@ -86,7 +86,29 @@ Two public surfaces trade the other way from the four fail-open primitives:
   namespaced; pass `namespace=` to keep a deployment's ids stable across a rename. The loop body
   and the supervisor that ties the lock to the heartbeat are yours to write.
 
-## 6. What stays out of the library
+## 6. The sliding window
+
+`cogno_sync.sliding_window` counts deliveries per contact and per tenant, exactly. What a host
+brings to it:
+
+- **The two keys**, distinct in one keyspace (`"c:…"`, `"t:…"`), with the account inside the
+  contact's key too, so one person writing to two accounts has two budgets. And **the instant** —
+  one clock source for all workers, in epoch seconds.
+- **The limits**, sized with `replay` over your own history. A limit nobody measured refuses real
+  people; leave a ceiling off (`RateLimits()`) until there is a number for it.
+- **The place of the call**: after de-duplication (a provider's re-delivery is the same
+  delivery) and before anything that costs money.
+- **What a failure means.** `RedisRateStore` raises, and there are two cases. `RateStoreContended`
+  is not an outage: the store works and other deliveries on the same keys keep landing first, so
+  refuse this one. A store ERROR means nothing is being limited, and a brake on cost should never
+  be the reason a real message was dropped: catch, log it, admit. Catch the first before the
+  second. One store per process, shared: its lock is what keeps a burst from contending with
+  itself.
+- **What is said, and when.** `refusal.notify` is once per contact per episode;
+  `refusal.new_episode` is once per episode of the key that refused, for the record or the alert.
+  Two texts, not one: a contact refused by the tenant's ceiling may have sent a single message.
+
+## 7. What stays out of the library
 
 Rates, ceilings, route prefixes, key formats, the message shown to a refused caller, and any
 escalation (a retry, a queue, a human). The primitives answer *may this proceed* and *has this

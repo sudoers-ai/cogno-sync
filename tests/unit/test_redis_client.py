@@ -18,6 +18,7 @@ from cogno_sync import (
     RedisTokenBucketLimiter,
     client_from_url,
 )
+from cogno_sync.sliding_window import RedisRateStore
 
 pytest.importorskip("redis", reason="the [redis] extra")
 
@@ -43,7 +44,7 @@ def test_an_empty_url_is_refused_loudly():
 
 
 def test_ONE_client_serves_every_adapter():
-    """The point of the uniform constructor: four primitives, one pool.
+    """The point of the uniform constructor: every primitive, one pool.
 
     Mutation: give any adapter its own ``from_url`` again and the identity below breaks."""
     client = client_from_url(URL, decode_responses=True)
@@ -52,6 +53,7 @@ def test_ONE_client_serves_every_adapter():
         RedisTokenBucketLimiter(client, rate_per_sec=1.0, burst=1),
         RedisIdempotencyStore(client),
         RedisDailyCap(client),
+        RedisRateStore(client),
     ]
     assert all(a._conn() is client for a in adapters)
 
@@ -62,7 +64,8 @@ def test_every_adapter_takes_the_SAME_two_arguments():
     for cls, kw in ((RedisLockProvider, {}),
                     (RedisTokenBucketLimiter, {"rate_per_sec": 1.0, "burst": 1}),
                     (RedisIdempotencyStore, {}),
-                    (RedisDailyCap, {})):
+                    (RedisDailyCap, {}),
+                    (RedisRateStore, {})):
         by_url = cls(url=URL, key_prefix="app:", **kw)          # type: ignore[operator]
         by_positional_url = cls(URL, **kw)                      # type: ignore[operator]
         assert by_url._url == by_positional_url._url == URL

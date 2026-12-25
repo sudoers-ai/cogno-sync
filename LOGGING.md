@@ -34,6 +34,9 @@ path, so the hot-path reasoning above does not reach them:**
   logged, `event=group_room_lock_failed` at WARNING, and it means the protected work was SKIPPED,
   not that it ran unguarded.
 
+`cogno_sync.sliding_window` logs nothing. Its stores return the decision, and its Redis store
+raises instead of failing open, so the line that says "not limiting right now" is the caller's.
+
 ## What gets logged
 
 | Logger | Event | Means |
