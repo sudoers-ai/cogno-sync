@@ -31,6 +31,7 @@ from datetime import datetime
 from typing import Any, Awaitable, Callable, Collection, Coroutine, Mapping, Optional
 
 from cogno_sync._numbers import count, seconds
+from cogno_sync.jobs._calls import apart, ended, followed, leave
 from cogno_sync.jobs.reminders import ERROR_OTHER, Reminder, error_class
 from cogno_sync.jobs.senders import Digest, SendOutcome, classify_send_exception, shown
 
@@ -170,15 +171,16 @@ class ReminderWorker:
         it has ``stop_grace_s`` seconds to finish. A second cancellation cuts it at once."""
         task = asyncio.ensure_future(work)
         try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:      # of the pass: it was asked to stop
             if self._grace_s and not task.done():
                 await asyncio.wait({task}, timeout=self._grace_s)
             raise
         finally:
             if not task.done():
                 task.cancel()
-            task.add_done_callback(lambda t: t.cancelled() or t.exception())    # read, so never "lost"
+            leave(task)
+        return ended(task)
 
     async def _deliver(self, r: Reminder, key: "tuple[str, str, datetime]", rehearse: bool,
                        abandoned: "dict[str, dict[str, int]]") -> int:
@@ -209,13 +211,13 @@ class ReminderWorker:
 
     async def _send(self, r: Reminder) -> SendOutcome:
         """One send, bounded, as a :class:`SendOutcome`. Never raises: one row must not take the others
-        with it."""
+        with it, and a sender that cancels ITSELF has failed like any other."""
         try:
             richer = getattr(self._sender, "send_outcome", None)
             if richer is None:
-                ok = bool(await asyncio.wait_for(self._sender.send(r), self._max_send_s))
+                ok = bool(await apart(self._max_send_s, self._sender.send, r))
                 return SendOutcome(ok, "" if ok else ERROR_OTHER)
-            out = await asyncio.wait_for(richer(r), self._max_send_s)
+            out = await apart(self._max_send_s, richer, r)
         except Exception as exc:  # noqa: BLE001 — see the docstring
             log.warning("event=reminder_send_failed id=%s error=%s", r.reminder_id, type(exc).__name__)
             return SendOutcome(False, classify_send_exception(exc))
@@ -231,7 +233,7 @@ class ReminderWorker:
         """Write the delivery. Whatever cuts this in the middle, an error or a cancellation, leaves the row
         known as sent, and :meth:`_deliver` only settles it the next time it is claimed."""
         try:
-            settled = await self._store.mark_sent(r.reminder_id, key[2])
+            settled = await apart(None, self._store.mark_sent, r.reminder_id, key[2])
         except BaseException:
             self._unsettled[key] = None
             while len(self._unsettled) > self._memory:
@@ -252,7 +254,7 @@ class ReminderWorker:
         counted = False
         if self._on_sent is not None:
             try:
-                counted = bool(await self._on_sent(r))
+                counted = bool(await apart(None, self._on_sent, r))
             except Exception as exc:  # noqa: BLE001 — a meter is never why a person is told twice
                 log.warning("event=reminder_on_sent_failed id=%s error=%s", r.reminder_id,
                             type(exc).__name__)
@@ -285,7 +287,7 @@ class ReminderWorker:
         notify = getattr(self._sender, "on_abandoned_row", None)
         if notify is not None:
             try:
-                await notify(r, out.reason)
+                await apart(None, notify, r, out.reason)
             except Exception as exc:  # noqa: BLE001 — a notice is said once, and is never retried
                 log.warning("event=reminder_abandon_notice_row_failed id=%s error=%s", r.reminder_id,
                             type(exc).__name__)
@@ -295,7 +297,7 @@ class ReminderWorker:
             return
         for tenant_id in sorted(abandoned):
             try:
-                await self._on_abandoned(tenant_id, dict(abandoned[tenant_id]))
+                await apart(None, self._on_abandoned, tenant_id, dict(abandoned[tenant_id]))
             except Exception as exc:  # noqa: BLE001 — nor may it cost the tenants after it
                 log.warning("event=reminder_abandon_notice_failed tenant=%s error=%s", tenant_id,
                             type(exc).__name__)
@@ -306,19 +308,21 @@ class ReminderWorker:
         """:meth:`tick`, then ``interval_s`` seconds of rest, until ``stop()`` is true.
 
         A pass that raises is logged and the loop goes on: the task of a loop that dies is one nobody
-        awaits, and the reminders stop with nothing red anywhere. ``on_tick(error)`` is told how each
-        pass ended (``None``: well), for whatever watches the loop."""
+        awaits, and the reminders of every tenant stop with nothing red anywhere. Only a cancellation of
+        THIS loop ends it; one that comes out of a sender, a hook or the store is that call's failure.
+        ``on_tick(error)`` is told how each pass ended (``None``: well), for whatever watches the loop."""
         pause = seconds(interval_s, "interval_s", zero_ok=True)
         while not (stop and stop()):
             error: "Optional[BaseException]" = None
             try:
-                await self.tick()
+                await followed(self.tick())
             except Exception as exc:  # noqa: BLE001 — see the docstring
                 error = exc
                 log.error("event=reminder_tick_failed error=%s — the loop goes on", type(exc).__name__)
             if on_tick is not None:
                 try:
                     on_tick(error)
-                except Exception as exc:  # noqa: BLE001 — a watcher does not stop what it watches
+                # not awaited, so a CancelledError here can only be its own
+                except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 — it only watches
                     log.warning("event=reminder_tick_hook_failed error=%s", type(exc).__name__)
             await asyncio.sleep(pause)

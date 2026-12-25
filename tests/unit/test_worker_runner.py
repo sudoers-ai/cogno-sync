@@ -81,6 +81,36 @@ async def test_a_loop_that_ends_on_its_own_is_said_and_a_cancelled_one_is_not(ca
     assert not [r for r in caplog.records if r.name == "asyncio"], "the cancelled one was left in peace"
 
 
+async def test_a_loop_cancelled_by_nobody_here_is_said_and_is_not_started_again(caplog):
+    """A ``CancelledError`` that came out of what the loop awaited: it used to end with no line at all."""
+    heard, runs = [], []
+
+    async def cancels_itself():
+        runs.append(1)
+        await asyncio.sleep(0)
+        raise asyncio.CancelledError()
+    spawn = TaskSpawner(enabled=True, shutdown_timeout_s=1, on_exit=lambda *how: heard.append(how))
+    spawn(cancels_itself(), name="queue")
+    spawn(_forever(), name="other")
+    await asyncio.sleep(0.01)
+    said = "event=worker_died name=queue outcome=cancelled error=CancelledError"
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [(logging.ERROR, said)]
+    assert heard == [("queue", "cancelled", None)] and runs == [1]
+    await spawn.shutdown()
+    assert len(caplog.records) == 1, "what the shutdown cancels is not said"
+
+
+async def test_a_loop_that_had_just_ended_when_the_shutdown_came_is_still_said(caplog):
+    async def cancels_itself():
+        raise asyncio.CancelledError()
+    spawn = TaskSpawner(enabled=True, shutdown_timeout_s=1)
+    task = spawn(cancels_itself(), name="queue")
+    await asyncio.sleep(0)
+    assert task.done() and not caplog.records, "it has ended, and nobody has been told yet"
+    await spawn.shutdown()
+    assert "event=worker_died name=queue outcome=cancelled" in caplog.text
+
+
 async def test_a_watcher_that_fails_does_not_stop_a_loop_from_starting():
     def broken(*args):
         raise RuntimeError()

@@ -23,6 +23,7 @@ from functools import lru_cache
 from typing import Any, Awaitable, Callable, Optional, Protocol, Sequence, Union, runtime_checkable
 
 from cogno_sync._numbers import seconds
+from cogno_sync.jobs._calls import apart
 from cogno_sync.jobs.reminders import (CALENDAR_KIND_REMINDER, ERROR_CHANNEL_4XX, ERROR_CHANNEL_5XX,
                                        ERROR_NO_CHANNEL, ERROR_NO_RECIPIENT, ERROR_OTHER,
                                        ERROR_TRANSPORT, Reminder, WallClock, error_class,
@@ -166,13 +167,12 @@ class _OnChannel:
 
     async def _note(self, reminder: Reminder, provider: str) -> None:
         # The message is already out. Nothing that happens here may turn it into a failure, which would
-        # send it again: not an exception, and not a wait with no end.
+        # send it again: not an exception, not a cancellation of its own, and not a wait with no end.
         if self._said_outside is None:
             return
         try:
-            await asyncio.wait_for(
-                self._said_outside(tenant_id=reminder.tenant_id, user_id=reminder.recipient,
-                                   provider=provider), self._note_timeout_s)
+            await apart(self._note_timeout_s, self._said_outside, tenant_id=reminder.tenant_id,
+                        user_id=reminder.recipient, provider=provider)
         except Exception as exc:  # noqa: BLE001 — see above
             log.warning("event=reminder_said_outside_failed id=%s error=%s", reminder.reminder_id,
                         type(exc).__name__)

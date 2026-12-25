@@ -79,10 +79,12 @@ class TaskSpawner:
     coroutine, writes the name in ``skipped`` and returns ``None``.
 
     **A loop that ends on its own is SAID**, at the moment it ends: ``event=worker_died`` with the name,
-    whether it raised or returned, and the CLASS of the error. It is not started again: that would hide
-    why it stopped. ``on_start(name, every_s)`` and ``on_exit(name, outcome, error)`` tell the same to
-    whatever watches your loops; ``every_s`` is the loop's interval, which is what lets a watcher tell a
-    loop that hangs. Neither can stop a loop by failing.
+    whether it ``raised``, ``returned`` or was ``cancelled``, and the CLASS of the error. A cancellation
+    that :meth:`shutdown` did not ask for is one of the three: it may have come out of what the loop
+    awaited. The loop is not started again, for that would hide why it stopped; the line and ``on_exit``
+    are what you act on. ``on_start(name, every_s)`` and ``on_exit(name, outcome, error)`` tell the same
+    to whatever watches your loops (``error`` is ``None`` unless it raised); ``every_s`` is the loop's
+    interval, which is what lets a watcher tell a loop that hangs. Neither can stop a loop by failing.
     """
 
     def __init__(self, *, enabled: bool, shutdown_timeout_s: float,
@@ -97,6 +99,7 @@ class TaskSpawner:
         self._prefix = task_prefix
         self._on_start = on_start
         self._on_exit = on_exit
+        self._asked: "set[asyncio.Task[Any]]" = set()       # what `shutdown` cancelled
 
     def __call__(self, coro: "Coroutine[Any, Any, Any]", *, name: str,
                  every_s: "Optional[float]" = None) -> "Optional[asyncio.Task[Any]]":
@@ -114,12 +117,13 @@ class TaskSpawner:
         return task
 
     def _ended(self, name: str, task: "asyncio.Task[Any]") -> None:
-        if task.cancelled():
+        if task.cancelled() and task in self._asked:
             return
-        exc = task.exception()
-        outcome = "raised" if isinstance(exc, BaseException) else "returned"
+        exc = None if task.cancelled() else task.exception()
+        failed = isinstance(exc, BaseException)
+        outcome = "cancelled" if task.cancelled() else "raised" if failed else "returned"
         log.error("event=worker_died name=%s outcome=%s error=%s", name, outcome,
-                  type(exc).__name__ if isinstance(exc, BaseException) else "-")
+                  type(exc).__name__ if failed else "CancelledError" if task.cancelled() else "-")
         if self._on_exit is not None:
             with contextlib.suppress(Exception):
                 self._on_exit(name, outcome, exc)
@@ -133,7 +137,9 @@ class TaskSpawner:
         wait is ``asyncio.wait``: ``wait_for`` waits for the cancellation to be OBEYED, so a task that
         swallows it would hold the shutdown for good."""
         for name, task in reversed(list(zip(self.started, self.tasks))):
-            task.cancel()
+            if not task.done():
+                self._asked.add(task)
+                task.cancel()
             done, _ = await asyncio.wait({task}, timeout=self.shutdown_timeout_s)
             if not done:
                 log.warning("event=worker_shutdown_timeout name=%s", name)
@@ -384,14 +390,14 @@ def main(registry: WorkerRegistry, *, dsn_env: str, lock_namespace: str,
         return EXIT_STOPPED
     if configure_logging is not None:
         configure_logging()
-    spec, why = registry._look(args[0])
-    if spec is None:
+    found, why = registry._look(args[0])
+    if found is None:
         print(why)
         return EXIT_USAGE
     dsn = os.environ.get(dsn_env, "").strip()
     if not dsn:
         raise SystemExit(f"{dsn_env} is not set")
-    return asyncio.run(run_worker(spec, dsn=dsn, lock_namespace=lock_namespace,
+    return asyncio.run(run_worker(found, dsn=dsn, lock_namespace=lock_namespace,
                                   stop_grace_s=stop_grace_s, lock_lost_code=lock_lost_code))
 
 

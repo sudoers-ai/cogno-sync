@@ -117,11 +117,13 @@ async def test_an_answer_that_says_nothing_is_not_a_delivery(caplog):
     assert not caplog.records, "with nobody to tell, nothing failed"
 
 
-@pytest.mark.parametrize("trouble", ["raises", "hangs"])
+@pytest.mark.parametrize("trouble", ["raises", "hangs", "cancels itself"])
 async def test_what_happens_after_the_message_left_never_turns_it_into_a_failure(trouble, caplog):
     async def said_outside(**kw):
         if trouble == "raises":
             raise RuntimeError("ana-id is unknown")
+        if trouble == "cancels itself":
+            raise asyncio.CancelledError()
         await asyncio.Event().wait()
     sender = ChannelReminderSender(Channel(), message=as_message, said_outside=said_outside, note_timeout_s=0.01)
     assert await asyncio.wait_for(sender.send_outcome(row()), 2) == SendOutcome(True)

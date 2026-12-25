@@ -49,7 +49,9 @@ route that answers `503` is yours, and so is its line.
 `cogno_sync.jobs` logs what happened to each reminder, one line per outcome. **No line carries the
 text of a reminder, nor its recipient**: `to_sha=` is what the `digest` you pass makes of the
 recipient, and `-` without one. An exception is logged by its class, never by its message, which
-often holds an address or a token. `cogno_sync.jobs.recurring` logs nothing.
+often holds an address or a token. `error=CancelledInside` is a sender, a hook or a store call that
+ended as cancelled while nobody was stopping the worker; it counts as a failure of that call.
+`cogno_sync.jobs.recurring` logs nothing.
 
 `cogno_sync.workers.runner` logs the life of a loop, and an exception only by its class. A worker
 that loses its lock is ERROR here (`worker_lock_lost`) as well as WARNING in `workers.singleton`
@@ -94,7 +96,7 @@ every log call and every `raise` of the package.
 | | `event=worker_stand_down` | the process cannot prove it is the only one, and exits 3 without running. Normal for a second copy; for the only one, see `worker_lock_unavailable` |
 | | `event=worker_lock_lost` | ERROR — the lock could not be shown to be held any more; the loop was cancelled, exit 4 |
 | | `event=worker_failed` | ERROR — the loop, or its supervision, raised; exit 1 |
-| | `event=worker_died` | ERROR — a loop inside the application ended on its own (`outcome=raised` or `returned`); it runs nowhere until a restart |
+| | `event=worker_died` | ERROR — a loop inside the application ended on its own (`outcome=raised`, `returned` or `cancelled`: a cancellation the shutdown did not ask for); it runs nowhere until a restart |
 | | `event=worker_shutdown_timeout` | a loop did not end in `shutdown_timeout_s` and was left behind |
 | | `event=worker_shutdown_error` | a loop ended with an exception, seen at shutdown |
 | | `event=inprocess_workers_orphaned` | the application does not run its loops, and no worker declares these: they run in NO process |

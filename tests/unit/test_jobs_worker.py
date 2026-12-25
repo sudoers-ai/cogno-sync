@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import sqlite3
@@ -16,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from cogno_sync.jobs import _calls
 from cogno_sync.jobs import reminders as rem
 from cogno_sync.jobs.reminders import InMemoryReminderStore, Reminder, UnguardedReminderStore
 from cogno_sync.jobs.senders import LoggingReminderSender, SendOutcome
@@ -358,6 +360,9 @@ async def test_a_cancellation_lets_the_reminder_in_course_finish_and_starts_no_o
 @pytest.mark.parametrize("grace", [0, 0.001])
 async def test_without_time_to_finish_it_is_cut_and_stays_queued(grace):
     store, sender = await _cancel_in_the_middle(stop_grace_s=grace)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert _calls._LEFT == set(), "the send itself was cut, and does not go on behind the stop"
     await asyncio.sleep(0.08)
     assert sender.sent == ["a"] and (await status(store, "a"))[0] == "pending"
 
@@ -601,6 +606,136 @@ async def test_a_pass_that_raises_does_not_end_the_loop_nor_does_a_watcher(caplo
     await asyncio.wait_for(w.run(interval_s=0, stop=lambda: w.passes >= 1), 5)
     with pytest.raises(ValueError, match="interval_s"):
         await w.run(interval_s=float("nan"))
+
+
+async def _loop_until(w, done, **kw):
+    """The loop, until ``done()``; it is then stopped, and must still have been running."""
+    task = asyncio.create_task(w.run(interval_s=0, **kw))
+    for _ in range(500):
+        if done() or task.done():
+            break
+        await asyncio.sleep(0.001)
+    assert not task.done(), "the loop ended and nobody had stopped it"
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+def _cancels_itself(*args, **kwargs):
+    raise asyncio.CancelledError()
+
+
+async def _cancels_itself_later(*args, **kwargs):
+    await asyncio.sleep(0)
+    raise asyncio.CancelledError()
+
+
+@pytest.mark.parametrize("cancels", [_cancels_itself, _cancels_itself_later], ids=["called", "awaited"])
+@pytest.mark.parametrize("method", ["send", "send_outcome"])
+async def test_a_sender_that_cancels_itself_fails_its_reminder_and_the_loop_goes_on(method, cancels, caplog):
+    """It is not the stop of the worker, and it is not a reason for every other tenant to go without."""
+    class Cancels:
+        sent = []
+
+        async def answer(self, reminder):
+            if reminder.tenant_id == "acme":
+                return await cancels()
+            self.sent.append(reminder.reminder_id)
+            return True if method == "send" else SendOutcome(True)
+    setattr(Cancels, method, Cancels.answer)
+    store = await filled(row("a"), row("b", tenant="globex"), row("c", tenant="initech"))
+    w = worker(store, Cancels())
+    await _loop_until(w, lambda: store._by_id["a"].sent)
+    assert sorted(Cancels.sent) == ["b", "c"] and await status(store, "a") == ("abandoned", "other", 3)
+    assert caplog.text.count("event=reminder_send_failed id=a error=CancelledInside") == 3
+    assert "reminder_tick_failed" not in caplog.text
+
+
+async def test_a_hook_that_cancels_itself_costs_neither_the_loop_nor_the_rows_behind_it(caplog):
+    good, bad = SendOutcome(True), SendOutcome(False, "transport", permanent=True)
+    store, sender = await filled(row("a"), row("b"), row("c")), Sender(good, bad, good)
+    sender.on_abandoned_row = _cancels_itself_later
+    passes = []
+
+    def on_tick(error):
+        passes.append(error)
+        raise asyncio.CancelledError()
+    w = worker(store, sender, on_sent=_cancels_itself_later, on_abandoned=_cancels_itself_later)
+    await _loop_until(w, lambda: len(passes) > 2, on_tick=on_tick)
+    assert [(await status(store, r))[0] for r in "abc"] == ["delivered", "abandoned", "delivered"]
+    assert sender.sent == ["a", "b", "c"] and set(passes) == {None}
+    said = Counter(r.getMessage().split()[0] for r in caplog.records)
+    assert (said["event=reminder_on_sent_failed"], said["event=reminder_abandon_notice_row_failed"],
+            said["event=reminder_abandon_notice_failed"]) == (2, 1, 1)
+    assert said["event=reminder_tick_hook_failed"] == len(passes)
+
+
+@pytest.mark.parametrize("call", ["due", "mark_sent", "bump_attempt"])
+async def test_a_store_that_cancels_itself_fails_that_pass_and_not_the_loop(call, caplog):
+    class Cancels(InMemoryReminderStore):
+        left = 1
+
+    async def once(self, *args):
+        if self.left:
+            self.left -= 1
+            self._claims.clear()
+            raise asyncio.CancelledError()
+        return await getattr(InMemoryReminderStore, call)(self, *args)
+    setattr(Cancels, call, once)
+    store, counted = await filled(store=Cancels()), []
+
+    async def on_sent(reminder):
+        counted.append(reminder.reminder_id)
+    sender = Sender(*([FAIL] if call == "bump_attempt" else []), SendOutcome(True))
+    await _loop_until(worker(store, sender, on_sent=on_sent), lambda: store._by_id["r1"].sent)
+    assert (await status(store))[0] == "delivered" and counted == ["r1"]
+    assert sender.sent == ["r1"] * (2 if call == "bump_attempt" else 1), "one that left is not sent again"
+    assert caplog.text.count("event=reminder_tick_failed error=CancelledInside") == 1
+
+
+async def test_a_pass_never_ends_as_cancelled_when_nobody_cancelled_it():
+    """For whoever calls ``tick`` from a loop of his own. What was given up on before it is still told."""
+    class Cancels(InMemoryReminderStore):
+        async def bump_attempt(self, *args):
+            raise asyncio.CancelledError()
+    told = []
+
+    async def on_abandoned(*args):
+        told.append(args)
+    store = await filled(row("a"), row("b"), store=Cancels())
+    sender = Sender(SendOutcome(False, "transport", permanent=True), FAIL)
+    with pytest.raises(_calls.CancelledInside):
+        await worker(store, sender, on_abandoned=on_abandoned).tick()
+    assert told == [("acme", {"transport": 1})]
+
+
+async def test_a_sender_that_ignores_its_cut_is_left_behind_and_does_not_hold_the_queue(monkeypatch):
+    monkeypatch.setattr(_calls, "CUT_S", 0.02)
+    clock = asyncio.get_running_loop().time
+    until = clock() + 1.0
+
+    async def deaf(reminder):
+        while clock() < until:
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.sleep(0.05)
+    store, sender = await filled(row("a"), row("b")), Sender(deaf, SendOutcome(True))
+    assert await worker(store, sender, max_send_s=0.02).tick() == 1
+    assert clock() < until and len(_calls._LEFT) == 1, "the queue did not wait for it"
+    assert await status(store, "a") == ("pending", "", 1)
+    until = 0.0
+    await asyncio.sleep(0.1)
+    assert _calls._LEFT == set(), "and it is let go when it ends"
+
+
+async def test_a_send_that_answers_while_it_is_being_cut_has_answered():
+    async def answers_late(reminder):
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            return SendOutcome(True)            # the message was already on its way
+    store, sender = await filled(), Sender(answers_late)
+    assert await worker(store, sender, max_send_s=0.02).tick() == 1
+    assert (await status(store))[0] == "delivered"
 
 
 async def test_the_loop_sends_and_rests():
