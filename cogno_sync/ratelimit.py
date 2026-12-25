@@ -137,7 +137,8 @@ class RedisTokenBucketLimiter(_RedisAdapter):
                 return RateLimitDecision(True)
             return RateLimitDecision(False, retry_after=float(retry_ms) / 1000.0)
         except Exception as exc:   # noqa: BLE001 — fail-open: a Redis error never blocks a caller
-            log.warning("event=ratelimit_error key=%s error=%s proceeding_fail_open", key, exc)
+            log.warning("event=ratelimit_error key=%s error=%s proceeding_fail_open",
+                        key, type(exc).__name__)
             return RateLimitDecision(True)
 
 

@@ -9,12 +9,29 @@ from __future__ import annotations
 
 import asyncio
 import os
+from urllib.parse import urlsplit
 
 import pytest
 
 pytest.importorskip("redis", reason="the [redis] extra")
 
 REDIS_URL = os.environ.get("COGNO_TEST_REDIS_URL", "")
+
+
+def where(url: str) -> str:
+    """``url`` as a skip reason may print it: its scheme, host and port. A reason goes to the
+    terminal and to the CI's log, so nothing else of the URL does; one that does not read as a plain
+    Redis URL is named, not shown."""
+    unread = "the address in COGNO_TEST_REDIS_URL"
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return unread
+    if parts.scheme not in ("redis", "rediss") or not host \
+            or "@" in f"{parts.path}{parts.query}{parts.fragment}":
+        return unread
+    return f"{parts.scheme}://{host}:{port or 6379}"
 
 
 def _reachable(url: str) -> bool:
@@ -40,5 +57,5 @@ def redis_url() -> str:
     if not REDIS_URL:
         pytest.skip("set COGNO_TEST_REDIS_URL to run the real-Redis suite")
     if not _reachable(REDIS_URL):
-        pytest.skip(f"no reachable Redis at {REDIS_URL}")
+        pytest.skip(f"no reachable Redis at {where(REDIS_URL)}")
     return REDIS_URL

@@ -47,6 +47,14 @@ route that answers `503` is yours, and so is its line.
 `cogno_sync.sliding_window` logs nothing. Its stores return the decision, and its Redis store
 raises instead of failing open, so the line that says "not limiting right now" is the caller's.
 
+## An error is named, never quoted
+
+`error=` is the exception's CLASS (`error=ConnectionError`), in every line of this library. Its text
+is not logged and is not in any argument of the record: a client's error can quote the address it
+dialled, the credentials in it or the command it was sending. `worker_heartbeat_unwritable` adds the
+system's error number (`errno=13`). `tests/unit/test_no_foreign_text_in_logs.py` holds the rule for
+every log call and every `raise` of the package.
+
 ## What gets logged
 
 | Logger | Event | Means |
@@ -67,7 +75,7 @@ raises instead of failing open, so the line that says "not limiting right now" i
 | `cogno_sync.workers.singleton` | `event=worker_lock_unavailable` | ERROR — the advisory-lock database could not be reached; the worker stands down rather than risk a second runner |
 | | `event=worker_lock_probe_failed` | the lock connection stopped answering — the lock is treated as lost and the worker stops |
 | `cogno_sync.workers.heartbeat` | `event=worker_heartbeat` | one liveness beat (INFO) — the worker is alive; carries its pass count and uptime |
-| | `event=worker_heartbeat_unwritable` | the heartbeat file could not be written — the loop keeps running; a status probe will report this worker as missing |
+| | `event=worker_heartbeat_unwritable` | the heartbeat file could not be written — the loop keeps running; a status probe will report this worker as missing. Carries the `path`, the error's class and its `errno` |
 | `cogno_sync.cron` | `event=cron_job_orphaned` | the handler has no code for this `action` — the job did not run and will not be enqueued again |
 | `cogno_sync.drain` | `event=drain_file_cleared` | a request file with no live writer was removed, and this process takes work again; carries the writer's `pid` (`-` when unreadable) and the file's `age_s` |
 

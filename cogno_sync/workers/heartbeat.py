@@ -80,9 +80,9 @@ class Heartbeat:
         except OSError as exc:
             if not self._warned:      # once — a probe must not become the noisiest line in the log
                 self._warned = True
-                log.warning("event=worker_heartbeat_unwritable worker=%s path=%s error=%s — the "
-                            "loop keeps running; status will report this worker as missing",
-                            self.name, path, exc)
+                log.warning("event=worker_heartbeat_unwritable worker=%s path=%s error=%s errno=%s — "
+                            "the loop keeps running; status will report this worker as missing",
+                            self.name, path, type(exc).__name__, exc.errno)
             return None
         log.info("event=worker_heartbeat worker=%s pid=%d passes=%d uptime_s=%.0f note=%s",
                  self.name, payload["pid"], passes, payload["uptime_s"], note)

@@ -133,7 +133,8 @@ class RedisLockProvider(_RedisAdapter):
                 log.warning("event=lock_timeout key=%s waited=%.1fs proceeding_fail_open",
                             key, elapsed)
         except Exception as exc:  # noqa: BLE001 — fail-open: never drop work on a lock error
-            log.warning("event=lock_error key=%s error=%s proceeding_fail_open", key, exc)
+            log.warning("event=lock_error key=%s error=%s proceeding_fail_open",
+                        key, type(exc).__name__)
             yield
             return
         beat = (asyncio.ensure_future(self._heartbeat(r, lock_key, token, ttl, key))
@@ -151,7 +152,8 @@ class RedisLockProvider(_RedisAdapter):
                 try:
                     await r.eval(_LUA_RELEASE, 1, lock_key, token)
                 except Exception as exc:  # noqa: BLE001
-                    log.warning("event=lock_release_failed key=%s error=%s", key, exc)
+                    log.warning("event=lock_release_failed key=%s error=%s",
+                                key, type(exc).__name__)
 
     async def _wait(self, seconds: float) -> None:
         await (self._sleep or asyncio.sleep)(seconds)

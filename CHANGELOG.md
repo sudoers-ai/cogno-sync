@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Security
+
+- **A log line names an error by its class, never by its text.** `lock_error`, `lock_release_failed`,
+  `ratelimit_error` and `worker_heartbeat_unwritable` carried the text of the exception they caught,
+  which is written by the client library and can hold a connection's credentials. `error=` is now the
+  exception's class name, as it already was in the other lines; `worker_heartbeat_unwritable` adds
+  `errno=`. `cron_job_orphaned` takes `action=` from the job, not from the exception the handler
+  raised. A test reads every log call and every `raise` of the package from its source.
+- The real-Redis suite's skip reason prints the scheme, host and port of `COGNO_TEST_REDIS_URL`, and
+  nothing else of it.
+
+### Added
+
 - `cron` — a queue of scheduled jobs and the pass that drains it: `CronJob`, the `CronStore` port,
   `InMemoryCronStore` and `CronWorker`. A recurring job is enqueued again only after a success, and
   `UnknownCronAction` ends a job the handler has no code for as `ORPHANED`, with a warning that
