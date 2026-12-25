@@ -1,0 +1,324 @@
+"""The pass that sends what is due: claim, send, settle.
+
+**A reminder may still arrive twice, and these are the only ways left.** Sending and settling are two
+steps in two systems, so delivery is at least once:
+
+* the process DIES (``kill -9``, power) between the two;
+* the channel delivers and its answer never comes: the send counts as failed, and is tried again.
+
+Every other way is closed here, and each has a test:
+
+* *two workers*: the store claims the rows it hands out, for ``lease_s`` seconds, and a store that does
+  not declare it is refused. See :class:`~cogno_sync.jobs.reminders.ReminderStore`.
+* *a slow batch*: a claim that ends while its rows wait would hand them to a second worker. Each send is
+  bounded by ``max_send_s``, and none is started that the claim could not outlast.
+* *a restart*: a cancellation lets the reminder in course finish, send and settle, for up to
+  ``stop_grace_s`` seconds. Those behind it are not started.
+* *a store that fails right after a send*: this worker remembers the row, and settles it on the next
+  claim without sending it.
+* *your code after a send*: the row is settled BEFORE ``on_sent`` runs, and an error there is only
+  logged.
+* *a store that repeats itself*: a row that is terminal, or appears twice in a batch, is skipped.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections import OrderedDict
+from datetime import datetime
+from typing import Any, Awaitable, Callable, Collection, Coroutine, Mapping, Optional
+
+from cogno_sync._numbers import count, seconds
+from cogno_sync.jobs.reminders import ERROR_OTHER, Reminder, error_class
+from cogno_sync.jobs.senders import Digest, SendOutcome, classify_send_exception, shown
+
+log = logging.getLogger(__name__)
+
+
+def _nobody() -> "Collection[str]":
+    return ()
+
+
+class ReminderWorker:
+    """Sends the due reminders of every tenant. :meth:`tick` is one pass, :meth:`run` the loop.
+
+    Required, because no number fits everybody:
+
+    * ``now_fn``: the current hour as ``due_at`` is written
+      (:meth:`~cogno_sync.jobs.reminders.WallClock.now`).
+    * ``max_attempts``: how many failed sends until a reminder is abandoned.
+    * ``max_send_s``: how long ONE send may take, with everything the sender does after it: longer
+      than your channel's own timeout, and shorter than the store's lease. A send that is cut counts as
+      failed and is tried again, although it may have arrived.
+
+    What the application may be told:
+
+    * ``on_sent(reminder)``, after a delivery is settled; it answers whether it was counted. This is
+      where a meter goes. A rehearsal is not a delivery.
+    * ``on_abandoned(tenant_id, {error: how many})``, once per tenant and pass. Counts and classes only.
+
+    ``rehearsal_tenants()`` names the tenants whose reminders must not leave: they are logged, and end as
+    ``rehearsed``. It is read before anything is claimed, and when it raises nothing is sent.
+    ``rehearse_except`` lists the kinds whose sender rehearses on its own.
+
+    Three options undo a protection, and each is armed only by its own value:
+
+    * ``unclaimed_store=True`` accepts a store whose ``due`` does not say how long it claims for.
+      **Unsafe with two workers**, in one process or in several: both send every row. It is also the
+      only way to pass ``max_send_s=None``, a send with no limit.
+    * ``rehearsal_as_delivered=True`` writes a rehearsal as a delivery, and counts it in the answer of
+      :meth:`tick`. The row then says a person received what nobody sent.
+    * ``stop_grace_s=0`` cuts the reminder in course on a cancellation, and ``unsettled_memory=0``
+      forgets what could not be settled: both may send again.
+    """
+
+    def __init__(self, store: Any, sender: Any, *, now_fn: "Callable[[], datetime]", max_attempts: int,
+                 max_send_s: "Optional[float]",
+                 on_sent: "Optional[Callable[[Reminder], Awaitable[Any]]]" = None,
+                 on_abandoned: "Optional[Callable[[str, dict[str, int]], Awaitable[Any]]]" = None,
+                 rehearsal_tenants: "Callable[[], Collection[str]]" = _nobody,
+                 rehearse_except: "Collection[str]" = (), digest: "Optional[Digest]" = None,
+                 stop_grace_s: float = 5.0, unsettled_memory: int = 1000,
+                 unclaimed_store: bool = False, rehearsal_as_delivered: bool = False,
+                 clock: "Callable[[], float]" = time.monotonic) -> None:
+        self._store = store
+        self._sender = sender
+        self._now = now_fn
+        self._max_attempts = count(max_attempts, "max_attempts")
+        self._on_sent = on_sent
+        self._on_abandoned = on_abandoned
+        self._rehearsal_tenants = rehearsal_tenants
+        self._rehearse_except = frozenset(rehearse_except)
+        self._digest = digest
+        self._grace_s = seconds(stop_grace_s, "stop_grace_s", zero_ok=True)
+        self._memory = count(unsettled_memory, "unsettled_memory", least=0)
+        self._as_delivered = rehearsal_as_delivered is True
+        self._clock = clock
+        #: What was sent and could not be settled, oldest first.
+        self._unsettled: "OrderedDict[tuple[str, str, datetime], None]" = OrderedDict()
+        self._lease_s, self._max_send_s = self._bounds(max_send_s, unclaimed_store is True)
+
+    def _bounds(self, max_send_s: "Optional[float]", unclaimed: bool,
+                ) -> "tuple[Optional[float], Optional[float]]":
+        name = type(self._store).__name__
+        needed = ["mark_abandoned"] + ([] if unclaimed else ["note_doubt"])
+        for method in needed + ([] if self._as_delivered else ["mark_rehearsed"]):
+            if not callable(getattr(self._store, method, None)):
+                raise TypeError(f"{name} has no {method}: it cannot say how a reminder ended")
+        lease = getattr(self._store, "lease_s", None)
+        if lease is None and not unclaimed:
+            raise TypeError(f"{name} has no lease_s: nothing says that `due` claims what it returns, and "
+                            "two workers would send every reminder twice")
+        lease = None if lease is None else seconds(lease, "lease_s")
+        if max_send_s is None and unclaimed:
+            return lease, None
+        limit = seconds(max_send_s, "max_send_s")
+        if lease is not None and limit >= lease:
+            raise ValueError("max_send_s must be shorter than the store's lease_s")
+        return lease, limit
+
+    # ── one pass ─────────────────────────────────────────────────────────────────────────
+    async def tick(self, now: "Optional[datetime]" = None) -> int:
+        """Send every reminder that is due. Returns how many were delivered.
+
+        A failed send stays in the queue until ``max_attempts``. A store that fails ends the pass and
+        raises: what was not sent comes back when its claim ends. Whoever was abandoned before that is
+        still told to ``on_abandoned``; a cancellation tells nobody."""
+        abandoned: "dict[str, dict[str, int]]" = {}
+        try:
+            return await self._drain(self._now() if now is None else now, abandoned)
+        except asyncio.CancelledError:
+            abandoned.clear()
+            raise
+        finally:
+            await self._tell_abandoned(abandoned)
+
+    async def _drain(self, now: datetime, abandoned: "dict[str, dict[str, int]]") -> int:
+        rehearsed = self._rehearsals()
+        started = self._clock()         # BEFORE the claim: it can only end later than this says
+        rows = await self._store.due(now)
+        delivered = 0
+        seen: "set[tuple[str, str, datetime]]" = set()
+        for i, r in enumerate(rows):
+            key = (r.tenant_id, r.reminder_id, r.due_at)
+            why = ("no_tenant" if not r.tenant_id else "terminal" if r.sent
+                   else "repeated" if key in seen else "")
+            if why:
+                log.error("event=reminder_refused id=%s reason=%s — not sent", r.reminder_id, why)
+                continue
+            seen.add(key)
+            if self._lease_s is not None and self._max_send_s is not None \
+                    and started + self._lease_s - self._clock() <= self._max_send_s:
+                log.warning("event=reminder_claim_expired left=%d — the claim could end before the next "
+                            "send does; the rest waits for the next claim", len(rows) - i)
+                break
+            rehearse = r.tenant_id in rehearsed and r.kind not in self._rehearse_except
+            delivered += await self._whole(self._deliver(r, key, rehearse, abandoned))
+        return delivered
+
+    def _rehearsals(self) -> "frozenset[str]":
+        named = self._rehearsal_tenants()
+        if named is None or isinstance(named, (str, bytes)):
+            # `"ac" in "acme"` is true, and None would mean "nobody rehearses"
+            raise TypeError("rehearsal_tenants must answer a collection of tenant ids")
+        return frozenset(named)
+
+    async def _whole(self, work: "Coroutine[Any, Any, int]") -> int:
+        """Run one reminder from its send to its settle as a unit a cancellation does not cut in half:
+        it has ``stop_grace_s`` seconds to finish. A second cancellation cuts it at once."""
+        task = asyncio.ensure_future(work)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if self._grace_s and not task.done():
+                await asyncio.wait({task}, timeout=self._grace_s)
+            raise
+        finally:
+            if not task.done():
+                task.cancel()
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())    # read, so never "lost"
+
+    async def _deliver(self, r: Reminder, key: "tuple[str, str, datetime]", rehearse: bool,
+                       abandoned: "dict[str, dict[str, int]]") -> int:
+        """One reminder, from the send to the settle. 1 when it was delivered."""
+        due_at, doubt = r.due_at, r.doubt_channel    # as claimed: a store may hand out its own object
+        if key in self._unsettled:
+            await self._settle(r, key)
+            return 0
+        if rehearse:
+            log.info("event=reminder_sunk reminder_id=%s tenant=%s to_sha=%s chars=%d", r.reminder_id,
+                     r.tenant_id, shown(self._digest, r.recipient), len(r.summary or ""))
+            return await self._rehearsed(r, key)
+        out = await self._send(r)
+        if out.rehearsed:
+            return 0 if out.self_settled else await self._rehearsed(r, key)
+        if out.ok:
+            await self._delivered(r, key, out.self_settled)
+            return 1
+        if out.permanent:
+            await self._abandon(r, due_at, out, r.attempts, abandoned)
+            return 0
+        if r.doubt_channel and r.doubt_channel != doubt:
+            await self._store.note_doubt(r.reminder_id, due_at, r.doubt_channel)   # before the row goes back
+        attempts = await self._store.bump_attempt(r.reminder_id, due_at)
+        if attempts >= self._max_attempts:
+            await self._abandon(r, due_at, out, attempts, abandoned)
+        return 0
+
+    async def _send(self, r: Reminder) -> SendOutcome:
+        """One send, bounded, as a :class:`SendOutcome`. Never raises: one row must not take the others
+        with it."""
+        try:
+            richer = getattr(self._sender, "send_outcome", None)
+            if richer is None:
+                ok = bool(await asyncio.wait_for(self._sender.send(r), self._max_send_s))
+                return SendOutcome(ok, "" if ok else ERROR_OTHER)
+            out = await asyncio.wait_for(richer(r), self._max_send_s)
+        except Exception as exc:  # noqa: BLE001 — see the docstring
+            log.warning("event=reminder_send_failed id=%s error=%s", r.reminder_id, type(exc).__name__)
+            return SendOutcome(False, classify_send_exception(exc))
+        rehearsed = getattr(out, "rehearsed", False) is True
+        ok = bool(getattr(out, "ok", False)) and not rehearsed
+        return SendOutcome(ok, "" if ok else error_class(getattr(out, "error", "")),
+                           permanent=getattr(out, "permanent", False) is True,
+                           reason="" if ok else str(getattr(out, "reason", "") or ""),
+                           self_settled=getattr(out, "self_settled", False) is True, rehearsed=rehearsed)
+
+    # ── how it ends ──────────────────────────────────────────────────────────────────────
+    async def _settle(self, r: Reminder, key: "tuple[str, str, datetime]") -> None:
+        """Write the delivery. Whatever cuts this in the middle, an error or a cancellation, leaves the row
+        known as sent, and :meth:`_deliver` only settles it the next time it is claimed."""
+        try:
+            settled = await self._store.mark_sent(r.reminder_id, key[2])
+        except BaseException:
+            self._unsettled[key] = None
+            while len(self._unsettled) > self._memory:
+                self._unsettled.popitem(last=False)
+            raise
+        self._unsettled.pop(key, None)
+        if not settled:
+            log.warning("event=reminder_settle_refused id=%s sent_for=%s — the row moved since it was "
+                        "claimed; it stays queued for its new hour", r.reminder_id, key[2])
+
+    async def _delivered(self, r: Reminder, key: "tuple[str, str, datetime]", self_settled: bool) -> None:
+        failure: "Optional[Exception]" = None
+        if not self_settled:
+            try:
+                await self._settle(r, key)
+            except Exception as exc:  # noqa: BLE001 — raised below: the message is out, and is counted
+                failure = exc
+        counted = False
+        if self._on_sent is not None:
+            try:
+                counted = bool(await self._on_sent(r))
+            except Exception as exc:  # noqa: BLE001 — a meter is never why a person is told twice
+                log.warning("event=reminder_on_sent_failed id=%s error=%s", r.reminder_id,
+                            type(exc).__name__)
+        log.info("event=reminder_sent reminder_id=%s tenant=%s due_at=%s counted=%s", r.reminder_id,
+                 r.tenant_id, key[2].isoformat(), counted)
+        if failure is not None:
+            raise failure
+
+    async def _rehearsed(self, r: Reminder, key: "tuple[str, str, datetime]") -> int:
+        if self._as_delivered:
+            await self._settle(r, key)
+            return 1
+        if not await self._store.mark_rehearsed(r.reminder_id, key[2]):
+            log.warning("event=reminder_settle_refused id=%s sent_for=%s — the row moved since it was "
+                        "claimed; it stays queued for its new hour", r.reminder_id, key[2])
+        return 0
+
+    async def _abandon(self, r: Reminder, due_at: datetime, out: SendOutcome, attempts: int,
+                       abandoned: "dict[str, dict[str, int]]") -> None:
+        """Give up on a row. Whoever asked for it is told only when the give-up was WRITTEN: a refused one
+        is a row that moved, or that somebody else delivered."""
+        settled = bool(await self._store.mark_abandoned(r.reminder_id, due_at, out.error))
+        log.warning("event=reminder_abandoned id=%s tenant=%s attempts=%d error=%s settled=%s "
+                    "permanent=%s to_sha=%s", r.reminder_id, r.tenant_id, attempts, out.error, settled,
+                    out.permanent, shown(self._digest, r.recipient))
+        if not settled:
+            return
+        per_class = abandoned.setdefault(r.tenant_id, {})
+        per_class[out.error] = per_class.get(out.error, 0) + 1
+        notify = getattr(self._sender, "on_abandoned_row", None)
+        if notify is not None:
+            try:
+                await notify(r, out.reason)
+            except Exception as exc:  # noqa: BLE001 — a notice is said once, and is never retried
+                log.warning("event=reminder_abandon_notice_row_failed id=%s error=%s", r.reminder_id,
+                            type(exc).__name__)
+
+    async def _tell_abandoned(self, abandoned: "Mapping[str, dict[str, int]]") -> None:
+        if self._on_abandoned is None:
+            return
+        for tenant_id in sorted(abandoned):
+            try:
+                await self._on_abandoned(tenant_id, dict(abandoned[tenant_id]))
+            except Exception as exc:  # noqa: BLE001 — nor may it cost the tenants after it
+                log.warning("event=reminder_abandon_notice_failed tenant=%s error=%s", tenant_id,
+                            type(exc).__name__)
+
+    # ── the loop ─────────────────────────────────────────────────────────────────────────
+    async def run(self, *, interval_s: float, stop: "Optional[Callable[[], bool]]" = None,
+                  on_tick: "Optional[Callable[[Optional[BaseException]], None]]" = None) -> None:
+        """:meth:`tick`, then ``interval_s`` seconds of rest, until ``stop()`` is true.
+
+        A pass that raises is logged and the loop goes on: the task of a loop that dies is one nobody
+        awaits, and the reminders stop with nothing red anywhere. ``on_tick(error)`` is told how each
+        pass ended (``None``: well), for whatever watches the loop."""
+        pause = seconds(interval_s, "interval_s", zero_ok=True)
+        while not (stop and stop()):
+            error: "Optional[BaseException]" = None
+            try:
+                await self.tick()
+            except Exception as exc:  # noqa: BLE001 — see the docstring
+                error = exc
+                log.error("event=reminder_tick_failed error=%s — the loop goes on", type(exc).__name__)
+            if on_tick is not None:
+                try:
+                    on_tick(error)
+                except Exception as exc:  # noqa: BLE001 — a watcher does not stop what it watches
+                    log.warning("event=reminder_tick_hook_failed error=%s", type(exc).__name__)
+            await asyncio.sleep(pause)

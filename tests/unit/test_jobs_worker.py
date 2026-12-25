@@ -1,0 +1,709 @@
+"""The pass that claims, sends and settles, and every way a person could be told twice."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import sqlite3
+import subprocess
+import sys
+import textwrap
+from collections import Counter
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from cogno_sync.jobs import reminders as rem
+from cogno_sync.jobs.reminders import InMemoryReminderStore, Reminder, UnguardedReminderStore
+from cogno_sync.jobs.senders import LoggingReminderSender, SendOutcome
+from cogno_sync.jobs.worker import ReminderWorker
+
+NOON = datetime(2031, 5, 6, 12, 0)
+FAIL = SendOutcome(False, "channel_5xx")
+
+
+def row(rid: str = "r1", tenant: str = "acme", due: datetime = NOON, **over) -> Reminder:
+    return Reminder(**{**dict(reminder_id=rid, tenant_id=tenant, due_at=due, recipient="ana-id",
+                              summary="see you at six"), **over})
+
+
+class Sender:
+    """Answers from a script (the last answer repeats) and records every row it was given."""
+
+    def __init__(self, *script) -> None:
+        self.script, self.sent, self.told = list(script) or [SendOutcome(True)], [], []
+
+    async def send(self, reminder):
+        raise AssertionError("the richer method is preferred")
+
+    async def send_outcome(self, reminder):
+        self.sent.append(reminder.reminder_id)
+        answer = self.script.pop(0) if len(self.script) > 1 else self.script[0]
+        if callable(answer):
+            answer = answer(reminder)
+        if asyncio.iscoroutine(answer):
+            answer = await answer
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    async def on_abandoned_row(self, reminder, reason):
+        self.told.append((reminder.reminder_id, reason))
+
+
+def worker(store, sender, **over) -> ReminderWorker:
+    return ReminderWorker(store, sender, **{**dict(now_fn=lambda: NOON, max_attempts=3, max_send_s=5.0),
+                                            **over})
+
+
+async def filled(*rows, store=None):
+    store = store or InMemoryReminderStore()
+    for r in rows or [row()]:
+        await store.add(r)
+    return store
+
+
+async def status(store, rid="r1", tenant="acme"):
+    r = await store.get(rid, tenant)
+    return r.status, r.last_error, r.attempts
+
+
+# ── the plain pass ───────────────────────────────────────────────────────────────────────
+
+async def test_what_is_due_goes_out_once_and_is_counted_after_it_is_settled(caplog):
+    caplog.set_level(logging.INFO)
+    store, sender, counted = await filled(row(), row("later", due=NOON + timedelta(hours=1))), Sender(), []
+
+    async def on_sent(reminder):
+        counted.append(await status(store))
+        return True
+    w = worker(store, sender, on_sent=on_sent)
+    assert [await w.tick(), await w.tick()] == [1, 0]
+    assert sender.sent == ["r1"] and counted == [("delivered", "", 0)]
+    assert "event=reminder_sent reminder_id=r1 tenant=acme due_at=2031-05-06T12:00:00 counted=True" in caplog.text
+    assert "ana-id" not in caplog.text and "see you" not in caplog.text
+    assert await w.tick(NOON + timedelta(hours=2)) == 1
+
+
+async def test_a_failure_is_tried_again_and_given_up_on_at_the_limit():
+    store, sender, told = await filled(), Sender(FAIL, FAIL, SendOutcome(False, "x", reason="why")), []
+
+    async def on_abandoned(tenant, classes):
+        told.append((tenant, classes))
+    w = worker(store, sender, on_abandoned=on_abandoned)
+    seen = []
+    for _ in range(4):
+        assert await w.tick() == 0
+        seen.append(await status(store))
+    assert seen == [("pending", "", 1), ("pending", "", 2), ("abandoned", "other", 3), ("abandoned", "other", 3)]
+    assert len(sender.sent) == 3 and sender.told == [("r1", "why")] and told == [("acme", {"other": 1})]
+
+
+async def test_a_permanent_failure_is_given_up_on_at_once(caplog):
+    store, sender = await filled(), Sender(SendOutcome(False, "no_recipient", permanent=True))
+    assert await worker(store, sender, digest=lambda v: "d1gest").tick() == 0
+    assert await status(store) == ("abandoned", "no_recipient", 0)
+    assert "event=reminder_abandoned id=r1 tenant=acme attempts=0 error=no_recipient settled=True " \
+           "permanent=True to_sha=d1gest" in caplog.text
+
+
+async def test_a_sender_with_send_alone_answers_yes_or_no():
+    class Plain:
+        answer: object = True
+
+        async def send(self, reminder):
+            if isinstance(self.answer, Exception):
+                raise self.answer
+            return self.answer
+    plain = Plain()
+    store = await filled(row("a"), row("b"), row("c"))
+    w = worker(store, plain, max_attempts=1)
+    assert await w.tick(NOON) == 3
+    store = await filled()
+    plain.answer = False
+    await worker(store, plain, max_attempts=1).tick()
+    assert await status(store) == ("abandoned", "other", 1)
+    store = await filled()
+    plain.answer = ConnectionError("https://example.com/bot-TOKEN")
+    await worker(store, plain, max_attempts=1).tick()
+    assert await status(store) == ("abandoned", "transport", 1)
+
+
+async def test_an_outcome_that_leaves_a_field_out_is_read_the_careful_way():
+    """No ``ok`` is not a delivery; no ``permanent`` is tried again; no ``self_settled`` is settled here."""
+    for answer in (None, object(), SimpleNamespace(error="transport"), SimpleNamespace(ok=False)):
+        store = await filled()
+        assert await worker(store, Sender(answer)).tick() == 0
+        assert await status(store) == ("pending", "", 1)
+    store = await filled()
+    assert await worker(store, Sender(SimpleNamespace(ok=True))).tick() == 1
+    assert (await status(store))[0] == "delivered"
+
+
+async def test_with_nobody_to_tell_nothing_is_logged_as_failed(caplog):
+    class Plain:
+        async def send(self, reminder):
+            return reminder.reminder_id == "good"
+    caplog.set_level(logging.INFO)
+    store = await filled(row("good"), row("bad"))
+    w = worker(store, Plain(), max_attempts=1)
+    ticks = iter([False, True])
+    await asyncio.wait_for(w.run(interval_s=0, stop=lambda: next(ticks)), 5)
+    lines = [r.message.split()[0] for r in caplog.records]
+    assert sorted(lines) == ["event=reminder_abandoned", "event=reminder_sent"] and "counted=False" in caplog.text
+    assert "error=other" in caplog.text
+
+
+async def test_the_abandoned_are_told_per_tenant_and_one_bad_notice_costs_nobody_else(caplog):
+    rows = [row("a"), row("b"), row("c", tenant="globex"), row("d", tenant="initech")]
+    store, sender, told = await filled(*rows), Sender(SendOutcome(False, "transport", permanent=True)), []
+
+    async def notice(reminder, reason):
+        raise RuntimeError("ana-id")
+
+    async def on_abandoned(tenant, classes):
+        if tenant == "acme":
+            raise RuntimeError("ana-id")
+        told.append((tenant, classes))
+    sender.on_abandoned_row = notice
+    await worker(store, sender, on_abandoned=on_abandoned).tick()
+    assert told == [("globex", {"transport": 1}), ("initech", {"transport": 1})]
+    assert caplog.text.count("event=reminder_abandon_notice_row_failed") == 4
+    assert "event=reminder_abandon_notice_failed tenant=acme error=RuntimeError" in caplog.text
+    assert "ana-id" not in caplog.text
+
+
+async def test_a_doubt_is_stored_before_the_row_goes_back_to_the_queue():
+    calls = []
+
+    class Store(InMemoryReminderStore):
+        async def note_doubt(self, *args):
+            calls.append("doubt")
+            return await super().note_doubt(*args)
+
+        async def bump_attempt(self, *args):
+            calls.append("bump")
+            return await super().bump_attempt(*args)
+
+    def in_doubt(reminder):
+        reminder.doubt_channel = "wa"
+        return FAIL
+    store = await filled(store=Store())
+    w = worker(store, Sender(in_doubt))
+    await w.tick()
+    await w.tick()
+    assert calls == ["doubt", "bump", "bump"], "and it is written once"
+
+
+async def test_a_sender_that_settled_the_row_itself_is_left_alone(caplog):
+    def armed_again(reminder):
+        store._by_id["r1"] = row(due=NOON + timedelta(days=1))
+        return SendOutcome(True, self_settled=True)
+    store = await filled()
+    assert await worker(store, Sender(armed_again)).tick() == 1
+    assert (await status(store))[0] == "pending" and "settle_refused" not in caplog.text
+
+
+async def test_a_row_that_moved_during_the_send_keeps_its_new_hour(caplog):
+    async def moved(reminder):
+        reminder.due_at = NOON + timedelta(hours=3)          # the store hands out its own object
+        return SendOutcome(True)
+    store = await filled()
+    w = worker(store, Sender(moved, SendOutcome(True)))
+    assert await w.tick() == 1 and (await status(store))[0] == "pending"
+    assert "event=reminder_settle_refused id=r1 sent_for=2031-05-06 12:00:00" in caplog.text
+    assert await w.tick(NOON + timedelta(hours=3)) == 1 and (await status(store))[0] == "delivered"
+
+
+async def test_only_true_says_permanent_settled_or_rehearsed():
+    class Odd:
+        ok, error, permanent, self_settled, rehearsed = True, "", 1, "yes", "no"
+    store = await filled()
+    assert await worker(store, Sender(Odd())).tick() == 1
+    assert (await status(store))[0] == "delivered", "'yes' did not leave the row unsettled, to be sent again"
+    store, Odd.ok = await filled(), False
+    await worker(store, Sender(Odd())).tick()
+    assert (await status(store))[0] == "pending"
+
+
+# ── told twice: two workers ──────────────────────────────────────────────────────────────
+
+async def test_two_workers_at_the_same_time_send_each_row_once():
+    store = await filled(*[row(f"r{i}") for i in range(20)])
+    barrier = asyncio.Event()
+
+    async def slow(reminder):
+        await barrier.wait()
+        return SendOutcome(True)
+    senders = [Sender(slow), Sender(slow)]
+    passes = [asyncio.create_task(worker(store, s).tick()) for s in senders]
+    await asyncio.sleep(0)
+    barrier.set()
+    assert sum(await asyncio.gather(*passes)) == 20
+    assert max(Counter(senders[0].sent + senders[1].sent).values()) == 1
+
+
+async def test_a_store_that_does_not_claim_is_refused_and_the_option_shows_why():
+    store = await filled(store=UnguardedReminderStore())
+    with pytest.raises(TypeError, match="UnguardedReminderStore has no mark_rehearsed|has no lease_s"):
+        worker(store, Sender())
+    for not_true in (1, "true", None):
+        with pytest.raises(TypeError, match="has no lease_s: nothing says that `due` claims"):
+            worker(store, Sender(), unclaimed_store=not_true)
+    barrier = asyncio.Event()
+
+    async def slow(reminder):
+        await barrier.wait()
+        return SendOutcome(True)
+    senders = [Sender(slow), Sender(slow)]
+    passes = [asyncio.create_task(worker(store, s, unclaimed_store=True, max_send_s=None).tick())
+              for s in senders]
+    await asyncio.sleep(0)
+    barrier.set()
+    await asyncio.gather(*passes)
+    assert senders[0].sent == senders[1].sent == ["r1"], "sent twice: this is what the option accepts"
+
+
+@pytest.mark.parametrize("missing", ["mark_abandoned", "note_doubt", "mark_rehearsed"])
+def test_a_store_that_cannot_say_how_a_row_ended_is_refused(missing):
+    store = InMemoryReminderStore()
+    setattr(store, missing, None)
+    with pytest.raises(TypeError, match=f"has no {missing}"):
+        worker(store, Sender())
+
+
+def test_an_option_asks_the_store_only_for_what_it_uses():
+    store = InMemoryReminderStore()
+    store.mark_rehearsed = None
+    worker(store, Sender(), rehearsal_as_delivered=True)
+    store.note_doubt = None
+    worker(store, Sender(), rehearsal_as_delivered=True, unclaimed_store=True)
+    store.mark_abandoned = None
+    with pytest.raises(TypeError, match="has no mark_abandoned"):
+        worker(store, Sender(), rehearsal_as_delivered=True, unclaimed_store=True)
+
+
+@pytest.mark.parametrize("over", [
+    {"max_send_s": None}, {"max_send_s": 0}, {"max_send_s": float("nan")},
+    {"max_send_s": 120.0}, {"max_attempts": 0}, {"max_attempts": float("inf")}, {"max_attempts": None},
+    {"stop_grace_s": -1}, {"stop_grace_s": float("inf")}, {"unsettled_memory": -1}, {"unsettled_memory": 1.5},
+], ids=lambda o: "-".join(f"{k}={v}" for k, v in o.items()))
+def test_a_number_that_would_mean_no_limit_is_refused(over):
+    with pytest.raises(ValueError):
+        worker(InMemoryReminderStore(lease_s=120), Sender(), **over)
+
+
+# ── told twice: a slow batch ─────────────────────────────────────────────────────────────
+
+class Clock:
+    t = 0.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+async def test_no_send_is_started_that_the_claim_could_not_outlast(caplog):
+    clock = Clock()
+    store = await filled(*[row(f"r{i}") for i in range(5)], store=InMemoryReminderStore(lease_s=30, clock=clock))
+
+    def takes_ten(reminder):
+        clock.t += 10
+        return SendOutcome(True)
+    first, second = Sender(takes_ten), Sender()
+    assert await worker(store, first, clock=clock, max_send_s=10).tick() == 2
+    assert "event=reminder_claim_expired left=3" in caplog.text
+    clock.t += 30
+    assert await worker(store, second, clock=clock, max_send_s=11).tick() == 3
+    assert max(Counter(first.sent + second.sent).values()) == 1
+
+
+async def test_a_send_that_hangs_is_cut_and_counts_as_no_answer(caplog):
+    store, sender = await filled(row("a"), row("b")), Sender(lambda r: asyncio.sleep(60), SendOutcome(True))
+    assert await asyncio.wait_for(worker(store, sender, max_send_s=0.02, max_attempts=1).tick(), 5) == 1
+    assert await status(store, "a") == ("abandoned", "transport", 1)
+    assert "event=reminder_send_failed id=a error=TimeoutError" in caplog.text
+
+
+# ── told twice: a restart ────────────────────────────────────────────────────────────────
+
+async def _cancel_in_the_middle(**over):
+    store, going = await filled(row("a"), row("b")), asyncio.Event()
+
+    async def slow(reminder):
+        going.set()
+        await asyncio.sleep(0.05)
+        return SendOutcome(True)
+    sender, told = Sender(slow), []
+
+    async def on_abandoned(*args):
+        told.append(args)
+    task = asyncio.create_task(worker(store, sender, on_abandoned=on_abandoned, **over).tick())
+    await going.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert told == []
+    return store, sender
+
+
+async def test_a_cancellation_lets_the_reminder_in_course_finish_and_starts_no_other():
+    store, sender = await _cancel_in_the_middle()
+    assert sender.sent == ["a"] and (await status(store, "a"))[0] == "delivered"
+    assert (await status(store, "b"))[0] == "pending"
+
+
+@pytest.mark.parametrize("grace", [0, 0.001])
+async def test_without_time_to_finish_it_is_cut_and_stays_queued(grace):
+    store, sender = await _cancel_in_the_middle(stop_grace_s=grace)
+    await asyncio.sleep(0.08)
+    assert sender.sent == ["a"] and (await status(store, "a"))[0] == "pending"
+
+
+async def test_a_cancelled_pass_calls_nobody_on_its_way_out():
+    store, going, told = await filled(row("a"), row("b")), asyncio.Event(), []
+
+    async def slow(reminder):
+        going.set()
+        await asyncio.sleep(60)
+
+    async def on_abandoned(*args):
+        told.append(args)
+    sender = Sender(SendOutcome(False, "transport", permanent=True), slow)
+    task = asyncio.create_task(worker(store, sender, on_abandoned=on_abandoned, stop_grace_s=0).tick())
+    await going.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert (await status(store, "a"))[0] == "abandoned" and told == []
+
+
+async def test_a_second_cancellation_does_not_wait():
+    store, going = await filled(), asyncio.Event()
+
+    async def slow(reminder):
+        going.set()
+        await asyncio.sleep(60)
+    task = asyncio.create_task(worker(store, Sender(slow), stop_grace_s=60).tick())
+    await going.wait()
+    task.cancel()
+    await asyncio.sleep(0.01)
+    assert not task.done()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 2)
+
+
+# ── told twice: the store fails after the send ───────────────────────────────────────────
+
+class Flaky(InMemoryReminderStore):
+    """``mark_sent`` fails while ``down``; the claim is dropped, as when its lease ends."""
+
+    down = True
+
+    async def mark_sent(self, reminder_id, due_at):
+        if self.down:
+            self._claims.clear()
+            raise ConnectionError("the database is away")
+        return await super().mark_sent(reminder_id, due_at)
+
+
+async def test_a_message_that_left_and_could_not_be_settled_is_settled_and_not_sent_again():
+    store, sender, counted = await filled(store=Flaky()), Sender(), []
+
+    async def on_sent(reminder):
+        counted.append(reminder.reminder_id)
+        return True
+    w = worker(store, sender, on_sent=on_sent)
+    for _ in range(2):
+        with pytest.raises(ConnectionError):
+            await w.tick()
+    store.down = False
+    assert await w.tick() == 0
+    assert sender.sent == counted == ["r1"] and (await status(store))[0] == "delivered"
+    await store.add(row("r1", due=NOON))
+    assert w._unsettled == {}, "and it is forgotten"
+
+
+async def test_the_memory_is_bounded_and_zero_is_none():
+    for size, again in ((1, ["a", "b", "a"]), (0, ["a", "b", "a", "b"])):
+        store, sender = await filled(row("a"), row("b"), store=Flaky()), Sender()
+        w = worker(store, sender, unsettled_memory=size)
+        for rid in ("a", "b"):
+            keep = store._by_id.pop("b" if rid == "a" else "a")
+            with pytest.raises(ConnectionError):
+                await w.tick()
+            store._by_id[keep.reminder_id] = keep
+        store.down = False
+        store._by_id = dict(sorted(store._by_id.items()))
+        await w.tick()
+        assert sender.sent == again
+
+
+async def test_a_settle_that_is_cut_leaves_the_row_known_as_sent():
+    class Hangs(InMemoryReminderStore):
+        hang = True
+
+        async def mark_sent(self, reminder_id, due_at):
+            if self.hang:
+                self._claims.clear()
+                await asyncio.Event().wait()
+            return await super().mark_sent(reminder_id, due_at)
+    store, sender = await filled(store=Hangs()), Sender()
+    w = worker(store, sender, stop_grace_s=0.01)
+    task = asyncio.create_task(w.tick())
+    await asyncio.sleep(0.02)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.01)
+    store.hang = False
+    assert await w.tick() == 0 and sender.sent == ["r1"] and (await status(store))[0] == "delivered"
+
+
+async def test_a_moved_row_is_a_new_message_even_if_the_old_one_was_not_settled():
+    store, sender = await filled(store=Flaky()), Sender()
+    w = worker(store, sender)
+    with pytest.raises(ConnectionError):
+        await w.tick()
+    store.down = False
+    await store.add(row(due=NOON - timedelta(minutes=5)))
+    assert await w.tick() == 1 and sender.sent == ["r1", "r1"]
+
+
+# ── told twice: what runs after the send, and a store that repeats itself ────────────────
+
+async def test_a_meter_that_fails_does_not_send_it_again(caplog):
+    async def on_sent(reminder):
+        raise RuntimeError("ana-id")
+    store, sender = await filled(), Sender()
+    w = worker(store, sender, on_sent=on_sent)
+    assert [await w.tick(), await w.tick()] == [1, 0] and sender.sent == ["r1"]
+    assert "event=reminder_on_sent_failed id=r1 error=RuntimeError" in caplog.text and "ana-id" not in caplog.text
+
+
+async def test_a_row_that_is_terminal_repeated_or_nobodys_is_not_sent(caplog):
+    class Repeats(InMemoryReminderStore):
+        async def due(self, now):
+            return [row("a"), row("a"), row("b", status="delivered"), row("c", tenant=""), row("a", tenant="globex")]
+    sender = Sender()
+    await worker(Repeats(), sender).tick()
+    assert sender.sent == ["a", "a"], "the same id in two tenants is two rows"
+    assert [r.message.split()[2] for r in caplog.records if "event=reminder_refused" in r.message] == \
+        ["reason=repeated", "reason=terminal", "reason=no_tenant"]
+
+
+# ── rehearsals ───────────────────────────────────────────────────────────────────────────
+
+async def test_a_rehearsing_tenant_receives_nothing_and_the_row_says_so(caplog):
+    caplog.set_level(logging.INFO)
+    task_row = row("t", kind=rem.KIND_SCHEDULED_TASK)
+    store, sender, counted = await filled(row(), row("x", tenant="globex"), task_row), Sender(), []
+
+    async def on_sent(reminder):
+        counted.append(reminder.reminder_id)
+    w = worker(store, sender, rehearsal_tenants=lambda: ["acme"], on_sent=on_sent)
+    assert await w.tick() == 1 and sender.sent == counted == ["x"]
+    assert (await status(store))[0] == (await status(store, "t"))[0] == "rehearsed"
+    assert "event=reminder_sunk reminder_id=r1 tenant=acme to_sha=- chars=14" in caplog.text
+
+    store, sender = await filled(row(), row("t", kind=rem.KIND_SCHEDULED_TASK)), Sender()
+    await worker(store, sender, rehearsal_tenants=lambda: {"acme"},
+                 rehearse_except={rem.KIND_SCHEDULED_TASK}).tick()
+    assert sender.sent == ["t"], "a kind whose sender rehearses on its own is handed to it"
+
+
+@pytest.mark.parametrize("answer", [None, "acme-and-more", b"acme", RuntimeError()], ids=["none", "text", "bytes", "raises"])
+async def test_when_nobody_can_say_who_rehearses_nothing_is_claimed_or_sent(answer):
+    def tenants():
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    store, sender = await filled(), Sender()
+    with pytest.raises((TypeError, RuntimeError)):
+        await worker(store, sender, rehearsal_tenants=tenants).tick()
+    assert sender.sent == [] and len(await store.due(NOON)) == 1
+
+
+async def test_a_rehearsal_reads_as_delivered_only_when_asked_to():
+    for options, end, count in (({}, "rehearsed", 0), ({"rehearsal_as_delivered": 1}, "rehearsed", 0),
+                                ({"rehearsal_as_delivered": True}, "delivered", 1)):
+        store = await filled()
+        assert await worker(store, Sender(), rehearsal_tenants=lambda: {"acme"}, **options).tick() == count
+        assert (await status(store))[0] == end
+        store = await filled()
+        assert await worker(store, LoggingReminderSender(), **options).tick() == count
+        assert (await status(store))[0] == end
+
+
+async def test_a_rehearsal_does_not_land_on_a_row_that_moved_nor_on_one_the_sender_settled(caplog):
+    def moves(reminder):
+        reminder.due_at = NOON + timedelta(hours=1)
+        return SendOutcome(True, rehearsed=True)
+    store = await filled()
+    assert await worker(store, Sender(moves)).tick() == 0
+    assert (await status(store))[0] == "pending" and "event=reminder_settle_refused" in caplog.text
+    store = await filled()
+    assert await worker(store, Sender(SendOutcome(False, rehearsed=True, self_settled=True))).tick() == 0
+    assert (await status(store))[0] == "pending"
+
+
+async def test_a_give_up_that_was_not_written_is_told_to_nobody():
+    def delivered_elsewhere(reminder):
+        reminder.sent, reminder.status = True, "delivered"
+        return SendOutcome(False, "transport", permanent=True)
+    store, sender, told = await filled(), Sender(delivered_elsewhere), []
+
+    async def on_abandoned(*args):
+        told.append(args)
+    await worker(store, sender, on_abandoned=on_abandoned).tick()
+    assert sender.told == told == [] and (await status(store))[0] == "delivered"
+
+
+async def test_a_pass_that_breaks_still_tells_what_it_had_given_up_on():
+    class Breaks(InMemoryReminderStore):
+        async def bump_attempt(self, *args):
+            raise ConnectionError()
+    told = []
+
+    async def on_abandoned(*args):
+        told.append(args)
+    store = await filled(row("a"), row("b"), store=Breaks())
+    sender = Sender(SendOutcome(False, "transport", permanent=True), FAIL)
+    with pytest.raises(ConnectionError):
+        await worker(store, sender, on_abandoned=on_abandoned).tick()
+    assert told == [("acme", {"transport": 1})]
+
+
+# ── the loop ─────────────────────────────────────────────────────────────────────────────
+
+async def test_a_pass_that_raises_does_not_end_the_loop_nor_does_a_watcher(caplog):
+    class Fails(ReminderWorker):
+        passes = 0
+
+        async def tick(self, now=None):
+            self.passes += 1
+            if self.passes == 2:
+                raise RuntimeError("ana-id")
+            return 0
+    w, heard = Fails(InMemoryReminderStore(), Sender(), now_fn=lambda: NOON, max_attempts=1, max_send_s=1), []
+
+    def on_tick(error):
+        heard.append(type(error).__name__)
+        raise ValueError("ana-id")
+    await asyncio.wait_for(w.run(interval_s=0, stop=lambda: w.passes >= 4, on_tick=on_tick), 5)
+    assert heard == ["NoneType", "RuntimeError", "NoneType", "NoneType"]
+    assert caplog.text.count("event=reminder_tick_failed error=RuntimeError") == 1
+    assert caplog.text.count("event=reminder_tick_hook_failed error=ValueError") == 4 and "ana-id" not in caplog.text
+    w.passes = 0
+    await asyncio.wait_for(w.run(interval_s=0, stop=lambda: w.passes >= 1), 5)
+    with pytest.raises(ValueError, match="interval_s"):
+        await w.run(interval_s=float("nan"))
+
+
+async def test_the_loop_sends_and_rests():
+    store, sender = await filled(), Sender()
+    task = asyncio.create_task(worker(store, sender).run(interval_s=30))
+    await asyncio.sleep(0.05)
+    assert sender.sent == ["r1"] and not task.done()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+# ── the contract, with two PROCESSES over one file ───────────────────────────────────────
+
+SHARED = textwrap.dedent('''
+    import asyncio, json, sqlite3, sys, time
+    from datetime import datetime
+    from cogno_sync.jobs.reminders import InMemoryReminderStore, Reminder
+    from cogno_sync.jobs.worker import ReminderWorker
+    db, out, claims, die_after = sys.argv[1], sys.argv[2], sys.argv[3] == "claims", int(sys.argv[4])
+    NOON = datetime(2031, 5, 6, 12, 0)
+
+    class Shared:
+        """The port over a file two processes open. `claims` is what makes it one."""
+        lease_s = 2.0
+        def __init__(self):
+            self.c = sqlite3.connect(db, isolation_level=None, timeout=20)
+        async def due(self, now):
+            t = time.time()
+            self.c.execute("BEGIN IMMEDIATE")
+            rows = self.c.execute("SELECT id, tenant FROM r WHERE NOT sent AND locked < ? LIMIT 10",
+                                  (t,)).fetchall()
+            if claims:
+                self.c.executemany("UPDATE r SET locked = ? WHERE id = ?", [(t + self.lease_s, i) for i, _ in rows])
+            self.c.execute("COMMIT")
+            return [Reminder(i, tenant, NOON, "ana-id", "hi") for i, tenant in rows]
+        async def mark_sent(self, rid, due_at):
+            return self.c.execute("UPDATE r SET sent = 1 WHERE id = ?", (rid,)).rowcount > 0
+        async def bump_attempt(self, rid, due_at): return 1
+        async def note_doubt(self, *a): return True
+        async def mark_abandoned(self, *a): return True
+        async def mark_rehearsed(self, *a): return True
+
+    sent = 0
+    class Sender:
+        async def send(self, r):
+            global sent
+            with open(out, "a") as f:
+                f.write(json.dumps([r.tenant_id, r.reminder_id]) + "\\n")
+            sent += 1
+            if sent == die_after:
+                import os; os._exit(9)              # between the send and the settle
+            await asyncio.sleep(0.004)
+            return True
+
+    async def main():
+        w = ReminderWorker(Shared(), Sender(), now_fn=lambda: NOON, max_attempts=3, max_send_s=0.5)
+        print("ready", flush=True)
+        sys.stdin.readline()                        # both start together
+        until = time.time() + float(sys.argv[5])
+        while time.time() < until:
+            await w.tick()
+            await asyncio.sleep(0.005)
+    asyncio.run(main())
+''')
+
+
+def _two_processes(tmp_path: Path, mode: str, *, die_after: int = 0, run_s: float = 1.0) -> "Counter[str]":
+    db, out = tmp_path / "queue.db", tmp_path / "sent.jsonl"
+    with sqlite3.connect(db) as c:
+        c.execute("CREATE TABLE r (id TEXT PRIMARY KEY, tenant TEXT, sent INTEGER, locked REAL)")
+        c.executemany("INSERT INTO r VALUES (?, ?, 0, 0)", [(f"r{i}", f"t{i % 3}") for i in range(60)])
+    script = tmp_path / "one_worker.py"
+    script.write_text(SHARED)
+    running = [subprocess.Popen([sys.executable, str(script), str(db), str(out), mode, str(die), str(run_s)],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+               for die in (die_after, 0)]
+    for p in running:
+        assert p.stdout.readline().strip() == "ready"
+    for p in running:
+        p.stdin.write("go\n")
+        p.stdin.flush()
+    codes = [p.wait(timeout=60) for p in running]
+    for p in running:
+        p.stdin.close()
+        p.stdout.close()
+    assert codes == [9 if die_after else 0, 0]
+    lines = [json.loads(line) for line in out.read_text().splitlines()]
+    assert all(tenant == f"t{int(rid[1:]) % 3}" for tenant, rid in lines), "each row for its own tenant"
+    return Counter(rid for _, rid in lines)
+
+
+def test_two_processes_over_one_store_send_every_row_once(tmp_path):
+    sent = _two_processes(tmp_path, "claims")
+    assert len(sent) == 60 and set(sent.values()) == {1}
+
+
+def test_and_without_the_claim_they_do_not(tmp_path):
+    """The control: the same two processes and the same file, with a ``due`` that only reads."""
+    assert max(_two_processes(tmp_path, "reads").values()) > 1
+
+
+def test_a_process_that_dies_loses_no_row_and_repeats_at_most_the_one_in_its_hands(tmp_path):
+    sent = _two_processes(tmp_path, "claims", die_after=3, run_s=3.5)
+    assert len(sent) == 60, "its claims expired, and the other process sent them"
+    assert sorted(sent.values(), reverse=True)[:2] == [2, 1], "at least once: only the unsettled one repeats"

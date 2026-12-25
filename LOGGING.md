@@ -9,9 +9,11 @@ This library follows the Cogno house rule: **libraries emit, the host configures
 
 ## Level policy
 
-- **ERROR** — one case only: `event=worker_lock_unavailable` (`workers.singleton`), when the
-  advisory-lock database cannot be reached and the worker stands DOWN rather than risk a second
-  runner. It is ERROR because the loop does not run at all until it is fixed.
+- **ERROR** — something that should run does not, or was refused, until somebody acts.
+  `event=worker_lock_unavailable` (`workers.singleton`): the advisory-lock database cannot be
+  reached and the worker stands DOWN rather than risk a second runner. In `cogno_sync.jobs`:
+  `event=reminder_tick_failed` (a whole pass broke), `event=reminder_refused` and
+  `event=reminder_channel_refused` (a row or a channel that must not be used was handed over).
 - **WARNING** — the fail-open paths, and they are the ones worth alerting on: the guard you
   configured is not running right now. Anything genuinely fatal elsewhere propagates as an
   exception instead of being logged.
@@ -41,6 +43,11 @@ logged here (the job is `FAILED` in the store); log it in the handler, which kno
 `cogno_sync.drain` has one event, `event=drain_file_cleared` at WARNING: an operator undid a drain
 request whose writer was gone. Entering the mode and refusing a delivery are NOT logged here; the
 route that answers `503` is yours, and so is its line.
+
+`cogno_sync.jobs` logs what happened to each reminder, one line per outcome. **No line carries the
+text of a reminder, nor its recipient**: `to_sha=` is what the `digest` you pass makes of the
+recipient, and `-` without one. An exception is logged by its class, never by its message, which
+often holds an address or a token. `cogno_sync.jobs.recurring` logs nothing.
 
 `cogno_sync.inflight` logs nothing: it is a number to read, in your health payload.
 
@@ -78,6 +85,26 @@ every log call and every `raise` of the package.
 | `cogno_sync.workers.heartbeat` | `event=worker_heartbeat` | one liveness beat (INFO) — the worker is alive; carries its pass count and uptime |
 | | `event=worker_heartbeat_unwritable` | the heartbeat file could not be written — the loop keeps running; a status probe will report this worker as missing. Carries the `path`, the error's class and its `errno` |
 | `cogno_sync.cron` | `event=cron_job_orphaned` | the handler has no code for this `action` — the job did not run and will not be enqueued again |
+| `cogno_sync.jobs.reminders` | `event=reminder_tz_invalid` | the declared time zone is unknown and the `fallback` you named is in use: hours are read in ANOTHER zone until it is fixed |
+| `cogno_sync.jobs.senders` | `event=reminder_no_recipient` | the row has nobody to send to |
+| | `event=reminder_no_channel` | no channel is known for this person in this tenant — nothing was sent |
+| | `event=reminder_identity_error` | the directory could not say which channel the person is on |
+| | `event=reminder_channel_unavailable` | the person's channel is not registered for the tenant |
+| | `event=reminder_channel_refused` | ERROR — the registry answered with a channel of ANOTHER tenant; nothing was sent |
+| | `event=reminder_said_outside_failed` | the message left, and the note of it to the conversation did not |
+| | `event=reminder_would_send` | INFO — `LoggingReminderSender`: nothing left |
+| `cogno_sync.jobs.worker` | `event=reminder_sent` | INFO — delivered and settled; `counted=` is what `on_sent` answered |
+| | `event=reminder_sunk` | INFO — the tenant is rehearsing: nothing left |
+| | `event=reminder_send_failed` | the sender raised, or did not answer within `max_send_s` (`error=TimeoutError`); the row is tried again |
+| | `event=reminder_abandoned` | given up on: `error=` is its class, `permanent=True` when the sender said so, `settled=False` when the row had moved and stays queued |
+| | `event=reminder_settle_refused` | the row was moved while it was being sent; it stays queued for its new hour |
+| | `event=reminder_claim_expired` | the batch was slower than its claim: `left=` rows wait for the next one. Frequent: a smaller batch, or a longer lease |
+| | `event=reminder_refused` | ERROR — the store handed over a row with no tenant, one already terminal, or the same one twice (`reason=`); it was not sent |
+| | `event=reminder_on_sent_failed` | the message left and is settled, and your `on_sent` raised: it may not be counted |
+| | `event=reminder_abandon_notice_row_failed` | the sender's own notice about an abandoned row raised |
+| | `event=reminder_abandon_notice_failed` | your `on_abandoned` raised for this tenant |
+| | `event=reminder_tick_failed` | ERROR — a whole pass raised; the loop goes on |
+| | `event=reminder_tick_hook_failed` | your `on_tick` raised; the loop goes on |
 | `cogno_sync.drain` | `event=drain_file_cleared` | a request file with no live writer was removed, and this process takes work again; carries the writer's `pid` (`-` when unreadable) and the file's `age_s` |
 
 The two `request_body_*` lines carry the `door=` the caller named and nothing of the request. The
