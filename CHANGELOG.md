@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- `asgi` — a bounded body read for an ASGI application, behind the `[fastapi]` extra:
+  `read_bounded` reads a request body under a byte ceiling and an optional deadline and answers
+  the refusal itself (`BODY_TOO_LARGE`, `BODY_TOO_SLOW`); `capped_body_route` is a route class that
+  applies the ceiling to every route of a router. A client that leaves mid-body is answered 408.
+  The route class has no deadline of its own. `import cogno_sync` still works without FastAPI.
+- `sliding_window` — an exact sliding window over two keys, as one pure rule with two stores
+  (memory and Redis). A contended write is decided again under a per-instance lock; contention
+  **refuses** (`RateStoreContended`), a store error admits. Entries expire by their own horizon.
+
 ## 0.2.0 — 2026-12-10
 
 - `group_lock` — a per-key turn lock that **fails CLOSED**, the counterpart to `locks` (which
