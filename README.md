@@ -29,6 +29,9 @@ If you need the opposite (a strict guard that must refuse when it cannot verify)
 configure your way there — wrap the port and decide it in your own code, where the trade-off is
 visible.
 
+Two pieces of this library are not in that list, and say so where they are described: the room
+lock, which fails CLOSED, and the Redis store of the sliding window, which raises.
+
 ## One client, one pool
 
 Every `Redis*` adapter here takes the **same** constructor:
@@ -115,6 +118,59 @@ apps in one runtime can differ.
 for the unauthenticated routes where the signature can only be verified *after* the payload is
 read, and where `await request.body()` would buffer an unbounded stream into the worker's heap.
 
+Two more shapes of the same read, for when the route wants the answer already written:
+
+```python
+from cogno_sync.asgi import read_bounded, capped_body_route
+
+# a route that reads its own body: 413 past the limit, 408 when it takes too long to arrive
+body, refused = await read_bounded(request, limit=64 * 1024, door="upload", wait_s=10)
+if refused is not None:
+    return refused
+
+# a FastAPI router whose routes take a pydantic model: the framework reads the WHOLE body before
+# it validates it, and before the auth dependency runs, so the ceiling goes in front of both
+router = APIRouter(route_class=capped_body_route(64 * 1024, door="signup"))
+```
+
+`door` is your own literal, for the log line. `capped_body_route` needs FastAPI
+(`pip install "cogno-sync[fastapi]"`), imported only when it is called; everything else in the
+module needs Starlette alone.
+
+## An exact window, over two keys
+
+A token bucket with `burst=10, rate=10/min` lets 10 through at once and then one every 6 s: about
+610 an hour. When the limit you mean is "10 in any minute **and** 100 in any hour, per contact, and
+a ceiling for the account they all belong to", that is `cogno_sync.sliding_window`:
+
+```python
+from cogno_sync.sliding_window import InMemoryRateStore, RateLimits, RedisRateStore, replay
+
+store = RedisRateStore(redis) if redis else InMemoryRateStore()
+# the contact's key carries the account: one person writing to two accounts is two budgets
+out = await store.evaluate(f"c:{account_id}:{contact_id}", f"t:{account_id}", time.time(),
+                           contact_limits=RateLimits(per_minute=10, per_hour=100),
+                           tenant_limits=RateLimits(per_minute=200))   # RateLimits() = off
+if not out.allowed:
+    if out.refusal.notify:              # this contact has not been told in this episode
+        await say(out.refusal.code)     # rate_limited_contact | rate_limited_tenant
+    return
+```
+
+- **Refusals do not spend the budget**, and admission is all-or-nothing over the two keys.
+- **A run of refusals is one episode**, which ends when its window empties. `new_episode` marks
+  the refusal worth recording or alerting on, `notify` the one worth answering, so a bot sending
+  100 a minute hears one notice and two automations do not amplify each other.
+- **The rule is one pure function**, `evaluate`, and `replay` runs it over a recorded history of
+  `(sender, instant)` pairs: size the limits from real traffic, with the code that will apply
+  them, before you turn them on.
+- **`RedisRateStore` raises, and you decide**: on a failure it admits nothing and refuses nothing.
+  `RateStoreContended` means the store is up and other workers keep landing on the same keys
+  first: **refuse** that delivery. Any other error means nothing is being counted: for a cost
+  guard, catch it, log it, and **admit**. Build one store per process and share it: its own
+  deliveries take turns, so a burst in one process is counted and not contended, and a Redis that
+  hangs costs the whole queue one timeout of your client, not one per delivery.
+
 ## A lock that fails CLOSED
 
 The four ports above fail open — the right trade on a request path. For a shared resource that
@@ -168,6 +224,7 @@ The loop body and its supervisor are yours to write; this is only the lock and t
 pip install cogno-sync                # zero hard dependencies
 pip install "cogno-sync[redis]"       # the cross-worker adapters
 pip install "cogno-sync[asgi]"        # the middleware + body cap
+pip install "cogno-sync[fastapi]"     # the capped route class (brings Starlette with it)
 pip install "cogno-sync[postgres]"    # the worker singleton lock (psycopg)
 pip install -e ".[dev]"               # tests + lint + type-check
 ```

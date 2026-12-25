@@ -7,9 +7,10 @@ store, and a rolling daily counter. Every adapter is async, every one **fails op
 one takes the same constructor — a ready client, or a URL to build one from.
 
 :mod:`cogno_sync.group_lock` adds the one port that FAILS CLOSED instead: a per-key turn lock
-for a shared resource only one holder may touch at a time. :mod:`cogno_sync.workers` is the
-worker skeleton — a Postgres singleton lock and a heartbeat file — for processes that run a
-background loop.
+for a shared resource only one holder may touch at a time. :mod:`cogno_sync.sliding_window` is
+an exact "N in the last minute / hour" over two keys, a pure rule with two stores; its Redis store
+RAISES, and the caller decides. :mod:`cogno_sync.workers` is the worker skeleton — a Postgres
+singleton lock and a heartbeat file — for processes that run a background loop.
 
 Redis is an optional extra (``cogno-sync[redis]``), imported only when a client is built; the
 ASGI middleware lives in :mod:`cogno_sync.asgi` behind ``cogno-sync[asgi]``. Importing this

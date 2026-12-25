@@ -50,6 +50,11 @@ the safe default (guard everything). Two notes from operating this:
   read (webhooks) is usually the one you must NOT put behind an IP limiter: a provider's shared
   egress addresses collapse onto one key and real messages get 429s the sender may never retry.
   Bound those with `read_capped_body` and your own per-account budget instead.
+- A **login does not bound a body.** FastAPI reads the whole body of a route that declares a
+  model before it runs the auth dependency, so a stranger's body is buffered in full on its way to
+  the 401. Give such a router `route_class=capped_body_route(limit, door=…)`; a route that reads
+  the request itself calls `read_bounded` with a limit of its own. The limits are yours: size each
+  from what the route is for.
 - `trusted_proxy_hops` must match your real topology. Too low and a caller can forge a fresh
   identity per request; too high and everyone collapses onto the proxy's address.
 
@@ -58,6 +63,9 @@ the safe default (guard everything). Two notes from operating this:
 Every WARNING in `LOGGING.md` means *a guard you configured is not running right now*. Alert on
 them. `DailyCap.hit` returning `0` is the same statement in a return value — treat it as
 "unknown", let the caller through, and count it.
+
+Two lines of `cogno_sync.asgi` are not in that class: `event=rate_limited` and
+`event=request_body_too_large` say that a guard RAN and refused a request.
 
 One exception: `event=group_room_lock_failed` (`group_lock`, below) means the opposite — the
 protected work was SKIPPED, not that it ran unguarded. See section 5.
@@ -78,7 +86,33 @@ Two public surfaces trade the other way from the four fail-open primitives:
   namespaced; pass `namespace=` to keep a deployment's ids stable across a rename. The loop body
   and the supervisor that ties the lock to the heartbeat are yours to write.
 
-## 6. What stays out of the library
+## 6. The sliding window
+
+`cogno_sync.sliding_window` counts deliveries per contact and per tenant, exactly. What a host
+brings to it:
+
+- **The two keys**, distinct in one keyspace (`"c:…"`, `"t:…"`), with the account inside the
+  contact's key too, so one person writing to two accounts has two budgets. And **the instant** —
+  one clock source for all workers, in epoch seconds.
+- **The limits**, sized with `replay` over your own history. A limit nobody measured refuses real
+  people; leave a ceiling off (`RateLimits()`) until there is a number for it.
+- **The place of the call**: after de-duplication (a provider's re-delivery is the same
+  delivery) and before anything that costs money.
+- **What a failure means.** `RedisRateStore` raises and decides nothing; the decision is yours, and
+  there are two cases. `RateStoreContended` is not an outage: the store works and other deliveries
+  on the same keys keep landing first, so refuse this one. A store ERROR means nothing is being
+  limited, and a brake on cost should never be the reason a real message was dropped: catch, log
+  it, admit. Catch the first before the second. One store per process, shared: its lock is what
+  keeps a burst from contending with itself.
+- **How long a failure takes.** Set the Redis client's `socket_timeout` (older `redis` releases have
+  none by default): without one, a server that hangs holds the turn, and everybody behind it, for
+  as long as it hangs. With one, whoever was waiting receives the error of the delivery in front,
+  so a queue waits for one failure of the client, its retries included, and not for one each.
+- **What is said, and when.** `refusal.notify` is once per contact per episode;
+  `refusal.new_episode` is once per episode of the key that refused, for the record or the alert.
+  Two texts, not one: a contact refused by the tenant's ceiling may have sent a single message.
+
+## 7. What stays out of the library
 
 Rates, ceilings, route prefixes, key formats, the message shown to a refused caller, and any
 escalation (a retry, a queue, a human). The primitives answer *may this proceed* and *has this

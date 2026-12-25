@@ -1,24 +1,34 @@
-"""ASGI edge helpers — the rate-limit middleware and a bounded body read.
+"""ASGI edge helpers — the rate-limit middleware and the bounded body reads.
 
 This is the only module here that needs a web framework, so it lives apart and behind the
-``[asgi]`` extra (Starlette): importing :mod:`cogno_sync` itself never pulls one in.
+``[asgi]`` extra (Starlette): importing :mod:`cogno_sync` itself never pulls one in. One function
+goes further and needs FastAPI, :func:`capped_body_route`; it imports it when it is CALLED (the
+``[fastapi]`` extra), so a plain Starlette application uses everything else here without it.
 
 * :class:`RateLimitMiddleware` applies a :class:`~cogno_sync.ratelimit.RateLimiter` to the
   guarded path prefixes and answers ``429`` with a ``Retry-After`` header.
 * :func:`read_capped_body` reads a request body incrementally and gives up past a limit,
   instead of buffering an unbounded stream into the worker's heap.
+* :func:`read_bounded` is that same read with the refusal already written: ``413`` past the
+  limit, and ``408`` when a body does not arrive within a wait the caller sets.
+* :func:`capped_body_route` puts it in front of a FastAPI route whose body is a pydantic model,
+  which the framework would otherwise read whole before any code of the route runs.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from typing import Any, Callable, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Sequence
 
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse
 
 from cogno_sync.ratelimit import RateLimiter
+
+if TYPE_CHECKING:
+    from fastapi.routing import APIRoute        # the [fastapi] extra, lazy at runtime
 
 log = logging.getLogger(__name__)
 
@@ -28,6 +38,14 @@ ALL_PATHS: tuple[str, ...] = ("/",)
 
 # A generous ceiling for a machine-to-machine POST (batched webhook events and the like).
 DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024
+
+# A ceiling for the JSON an interactive application saves (a form, a settings page). A FILE does
+# not belong under it: read a file as raw bytes, in a route with a ceiling of its own.
+MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
+
+# The ``detail`` of the two refusals below, for a route with no wording of its own.
+BODY_TOO_LARGE = "request body too large"
+BODY_TOO_SLOW = "the request body did not arrive in time"
 
 
 def client_ip_key(request: Request, *, trusted_proxy_hops: int = 1) -> str:
@@ -114,5 +132,101 @@ async def read_capped_body(request: Request, limit: int = DEFAULT_MAX_BODY_BYTES
     return b"".join(parts)
 
 
+
+async def read_bounded(request: Request, *, limit: int, door: str,
+                       detail: str = BODY_TOO_LARGE,
+                       headers: Optional[Mapping[str, str]] = None,
+                       wait_s: Optional[float] = None) -> "tuple[bytes, Optional[JSONResponse]]":
+    """``(body, None)``, or ``(b"", <413>)`` when the body passes ``limit`` bytes.
+
+    :func:`read_capped_body` for a route that reads its own body and wants the answer, not the
+    exception: a declared ``Content-Length`` over the limit is refused with nothing read, an
+    undeclared one at the chunk that crosses the limit. ``detail`` and ``headers`` shape the
+    refusal.
+
+    ``door`` names the route for the log line (``event=request_body_too_large``), which carries
+    nothing of the request. It must be the CALLER's literal, never a value a client can choose.
+
+    ``wait_s`` bounds the WHOLE read, so a client that trickles bytes, or sends none, does not
+    hold the connection: a body that has not arrived by then is a ``408``
+    (``event=request_body_timeout``). A client that leaves in the middle gets the same answer,
+    which nobody reads, instead of an error in the log. Without ``wait_s`` there is no wait to
+    bound, and Starlette's ``ClientDisconnect`` propagates as it does from ``request.body()``."""
+
+    def refusal(status: int, said: str) -> "tuple[bytes, Optional[JSONResponse]]":
+        return b"", JSONResponse({"detail": said}, status_code=status,
+                                 headers=dict(headers) if headers else None)
+
+    try:
+        reading = read_capped_body(request, limit=limit)
+        return (await reading if wait_s is None
+                else await asyncio.wait_for(reading, timeout=wait_s)), None
+    except (asyncio.TimeoutError, ClientDisconnect) as exc:
+        if wait_s is None:                       # no wait was asked for: not ours to answer
+            raise
+        log.info("event=request_body_timeout door=%s left=%s", door,
+                 isinstance(exc, ClientDisconnect))
+        return refusal(408, BODY_TOO_SLOW)
+    except BodyTooLarge:
+        log.warning("event=request_body_too_large door=%s limit=%d", door, limit)
+        return refusal(413, detail)
+
+
+def capped_body_route(limit: int, *, door: str) -> "type[APIRoute]":
+    """The FastAPI ``route_class`` whose routes answer ``413`` to a body over ``limit`` bytes.
+
+    ``APIRouter(route_class=capped_body_route(64 * 1024, door="signup"))``. FastAPI reads the
+    WHOLE body of a route that declares a model before it validates it, and before the route's
+    own code or its auth dependency runs. A login in front therefore does not bound anything: a
+    stranger's body is buffered in full on its way to the ``401``.
+
+    The body read under the ceiling is handed back to FastAPI through a replaying ``receive``, so
+    a request within the limit is parsed, validated and answered exactly as without it.
+
+    The ceiling is on SIZE only: a route of this class has **no deadline of its own**. A body that
+    never finishes holds its connection until the server, or the proxy in front, gives up on it.
+    A route that needs a deadline reads its own body with ``read_bounded(wait_s=…)``. A client
+    that LEAVES in the middle is a ``408`` (``event=request_body_timeout``), which nobody reads,
+    and never an error in the log.
+
+    A route that declares no body is left alone: FastAPI reads nothing for it. What counts is the
+    body the route declares itself, or through its own or its router's dependencies: declare it
+    there. If the route's own code reads the request (a file), bound it there with
+    :func:`read_bounded`.
+
+    Needs FastAPI (the ``[fastapi]`` extra), imported here, when the class is built."""
+    from fastapi.routing import APIRoute        # lazy: the [fastapi] extra
+
+    class CappedBodyRoute(APIRoute):
+        def get_route_handler(self) -> Callable[[Request], Any]:
+            handler = super().get_route_handler()
+            if self.body_field is None:
+                return handler
+
+            async def bounded(request: Request) -> Any:
+                try:
+                    body, refused = await read_bounded(request, limit=limit, door=door)
+                except ClientDisconnect:        # raised out of here it would be a 500
+                    log.info("event=request_body_timeout door=%s left=%s", door, True)
+                    return JSONResponse({"detail": BODY_TOO_SLOW}, status_code=408)
+                if refused is not None:
+                    return refused
+                pending = True
+
+                async def replay() -> Any:
+                    nonlocal pending
+                    if pending:
+                        pending = False
+                        return {"type": "http.request", "body": body, "more_body": False}
+                    return await request.receive()      # what follows a body: the disconnect
+
+                return await handler(Request(request.scope, replay))
+
+            return bounded
+
+    return CappedBodyRoute
+
+
 __all__ = ["RateLimitMiddleware", "client_ip_key", "read_capped_body", "BodyTooLarge",
-           "DEFAULT_MAX_BODY_BYTES", "ALL_PATHS"]
+           "read_bounded", "capped_body_route", "BODY_TOO_LARGE", "BODY_TOO_SLOW",
+           "MAX_JSON_BODY_BYTES", "DEFAULT_MAX_BODY_BYTES", "ALL_PATHS"]
