@@ -92,10 +92,10 @@ class ReminderWorker:
     ``tasks``, the :class:`~cogno_sync.jobs.recurring.ScheduledTaskStore`, is what makes repeating tasks go
     on: when an occurrence ends, however it ended, the worker writes the next one
     (:func:`~cogno_sync.jobs.recurring.arm_next`). It also asks it before each occurrence, and one whose task
-    is not active is closed without sending. A row with a ``task_id`` it does not hold is such a one. After an
-    outage a task fires ONCE and at its normal hour (:func:`~cogno_sync.jobs.recurring.hour_to_send`); a
-    reminder that is not a task is always sent, however late, with ``reminder.late_s`` for the
-    sender to say so.
+    is not active, or whose hour is past the task's ``until``, is closed without sending. A row with a
+    ``task_id`` it does not hold is such a one. After an outage a task fires ONCE and at its normal hour
+    (:func:`~cogno_sync.jobs.recurring.hour_to_send`); a reminder that is not a task is always sent, however
+    late, with ``reminder.late_s`` for the sender to say so.
 
     What the application may be told:
 
@@ -287,7 +287,8 @@ class ReminderWorker:
         tenant_id, reminder_id, due_at = key
         if self._of_task(was):
             task = await self._tasks.get(was.task_id, tenant_id)
-            goes_on = task is not None and task.status == STATUS_ACTIVE
+            goes_on = (task is not None and task.status == STATUS_ACTIVE
+                       and (task.until is None or due_at <= task.until))
             hour = hour_to_send(task.rule, due_at, now) if goes_on and not self._every_missed else due_at
             if hour != due_at:
                 if hour > now:
@@ -300,8 +301,8 @@ class ReminderWorker:
                     return None
                 goes_on = False         # it was past its last day, or the row was cancelled or moved just now
             if not goes_on:
-                # Its row was left behind, or a sweep wrote it at the moment the task was cancelled. It is
-                # closed and not deleted: whoever resumes the task at this moment arms a later hour.
+                # Its row was left behind, or a sweep wrote it at the moment the task was cancelled or past
+                # its end. It is closed and not deleted: whoever resumes the task now arms a later hour.
                 await self._store.mark_abandoned(reminder_id, due_at, ERROR_OTHER)
                 log.info("event=reminder_withdrawn id=%s tenant=%s reason=task_ended — not sent", reminder_id,
                          tenant_id)

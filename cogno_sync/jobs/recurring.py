@@ -20,7 +20,7 @@ time an occurrence ends (:func:`arm_next`), by the :class:`~cogno_sync.jobs.work
 given ``tasks=``. It is moved only while the task is active and the row is still there, in one write, so a
 task that is cancelled while its message is being sent does not come back. A process that stops between the
 end of one occurrence and that write leaves no next one: when you start, and every hour, ``add`` one for
-each active task that has no pending row.
+each active task that has no pending row, counted from the hour that ended and never past ``until``.
 
 **After an outage a task is not replayed.** The next hour is taken from now, not from the occurrence that
 ended, so a month down is one message and not thirty, at the task's normal hour: :func:`hour_to_send` says

@@ -804,6 +804,47 @@ async def test_a_task_whose_last_day_passed_in_the_outage_is_closed():
     assert (await store.get(rec.task_reminder_id("t1"), "acme")).status == "abandoned"
 
 
+def test_no_occurrence_is_sent_after_the_end_of_its_task(caplog):
+    """The property over 60 seeded rules with an end, and a sweep that knows nothing of ends and adds the next
+    hour whenever the row has ended: every occurrence up to the end is sent, once, and none after it."""
+    caplog.set_level("INFO")
+    sent = 0
+    for seed in range(60):
+        r = random.Random(seed)
+        text = r.choice([f"daily {r.randint(0, 23):02d}:{r.randint(0, 59):02d}",
+                         f"weekly {r.choice(['mon', 'tue,fri', 'wed', 'sat,sun'])} {r.randint(0, 23):02d}:30",
+                         f"monthly {r.randint(1, 31)} {r.randint(0, 23):02d}:15"])
+        until, every_missed, out = MONDAY + timedelta(minutes=r.randint(0, 20 * 1440)), r.random() < 0.3, []
+        if r.random() < 0.3:        # the end IS an occurrence, which still goes out
+            until = rec.next_occurrence(rule(text), until)
+
+        async def days():
+            store, tasks, now = Copies(), InMemoryScheduledTaskStore(), [MONDAY]
+            await tasks.add(replace(at_eight(), rule=rule(text), until=until))
+
+            class Sender:
+                async def send_outcome(self, reminder):
+                    out.append(reminder.due_at)
+                    return SendOutcome(True)
+            w = ReminderWorker(store, Sender(), now_fn=lambda: now[0], max_attempts=3, max_send_s=5, tasks=tasks,
+                               every_missed=every_missed)
+            while now[0] < until + timedelta(days=35):
+                there = await store.get(rec.task_reminder_id("t1"), "acme")
+                if there is None or there.sent:
+                    await store.add(first(text, after=now[0]))
+                await w.tick()
+                now[0] += timedelta(minutes=30)
+        virtual_time.run(days())
+        expected, due = [], rec.next_occurrence(rule(text), MONDAY)
+        while due <= until:
+            expected.append(due)
+            due = rec.next_occurrence(rule(text), due)
+        assert out == expected, (seed, text, until)
+        sent += len(out)
+    assert sent > 200
+    assert "event=reminder_withdrawn id=sched_task:t1 tenant=acme reason=task_ended" in caplog.text
+
+
 @pytest.mark.parametrize("night, hours_that_day", [
     (datetime(2031, 3, 30), 23), (datetime(2031, 10, 26), 25)], ids=["spring", "autumn"])
 async def test_on_the_night_the_clock_changes_nothing_is_lost_and_only_the_repeated_hour_is_early(

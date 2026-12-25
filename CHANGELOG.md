@@ -89,7 +89,8 @@
   goes on by itself when the worker has `tasks=`: the next occurrence is one conditional write, so a task that
   was cancelled during its send does not come back, and it is taken from the current hour, so an outage of a
   month is one message and not thirty-one (`every_missed=True` sends them all). A reminder that is late is
-  still sent, and `Reminder.late_s` says by how much. An `add` over a row that ended is ignored and said
+  still sent, and `Reminder.late_s` says by how much. An occurrence past the `until` of its task is closed and
+  never sent, whoever wrote its row. An `add` over a row that ended is ignored and said
   (`event=reminder_add_ignored`), but for the next occurrence of its task. `due_at` has one form, a naive hour, and `add`
   raises for any other. What a deployment MUST have, the six ways a message may still arrive twice, and
   what happens after an outage are in section 9 of `docs/HOST_INTEGRATION.md`. **This widens
