@@ -4,6 +4,22 @@
 
 > Status: **alpha** — extracted from a production host, with its suite.
 
+## What this library owns
+
+Two things, and the second is newer than the first:
+
+1. **Coordination between processes**: the four ports in the table below, a lock that fails
+   closed, a sliding window, and the skeleton of a background worker.
+2. **The life of one process**: a queue of scheduled jobs and the pass that drains it
+   (`cogno_sync.cron`); how many turns the process is running right now
+   (`cogno_sync.inflight`), which is what a graceful stop waits on; and the drain mode in which it
+   refuses new ones meanwhile (`cogno_sync.drain`).
+
+The second part is what a supervisor reads before it stops a process, so its limit matters: the
+library counts and refuses, and it never waits, signals or kills. The deadline is the supervisor's.
+
+What a job does, which keys and limits apply, and what a person reads are yours.
+
 ## The problem this is for
 
 Everything here exists because **one process is not the deployment**. The in-process versions of
@@ -217,6 +233,148 @@ queued), session-scoped (released when the connection dies, including `kill -9`)
 id is a deterministic signed 64-bit integer, frozen by golden vectors so a restart recomputes the
 same id. `Heartbeat` writes a liveness file (under `$COGNO_WORKER_STATE_DIR`) for a status probe.
 The loop body and its supervisor are yours to write; this is only the lock and the beat.
+
+## Scheduled jobs
+
+`cogno_sync.cron` is a queue of jobs that become due at an instant, and the pass that drains it:
+
+```python
+from cogno_sync.cron import CronJob, CronWorker, InMemoryCronStore, UnknownCronAction
+
+async def handler(job: CronJob) -> bool:
+    if job.action != "REMIND":
+        raise UnknownCronAction(job.action)     # never return True for work you did not do
+    await remind(job.identity_id, job.payload)
+    return True
+
+store = InMemoryCronStore()                     # yours: a durable CronStore over your database
+await store.enqueue(CronJob("acme", "REMIND", next_run_at=time.time() + 60, interval_seconds=3600))
+worker = CronWorker(store, handler)
+while running:
+    await worker.tick()                         # acquires what is due, runs it, records the result
+    await asyncio.sleep(15)
+```
+
+- **How a job ends**: `True` → `COMPLETED`, and a recurring job is enqueued again; `False` or an
+  exception → `FAILED`; `UnknownCronAction` → `ORPHANED`, with a warning that names the action.
+  Neither of the last two is enqueued again.
+- **An interval is elapsed seconds, counted from the end of a run, and not a wall clock.** A daily job
+  drifts by the time its runs take, and after a daylight-saving change it runs an hour earlier or
+  later on the local clock. For "every day at 09:00 here", compute each `next_run_at` in that time
+  zone yourself.
+- **The durable store is yours**, behind the `CronStore` port. It must acquire atomically, and its
+  claims must expire: nothing here recovers a job whose process died while running it.
+
+## What this process is running right now
+
+A supervisor that stops a process in the middle of a turn cuts it in half. `cogno_sync.inflight`
+is the number it waits on:
+
+```python
+from cogno_sync.inflight import InflightTurns, health_fields
+
+turns = InflightTurns()
+
+# in the request that accepts a delivery: counted BEFORE the 202 goes out, ONE token per request
+token = turns.begin()
+request.scope["inflight_tokens"].append(token)      # the middleware below releases it in any case
+background.add_task(deliver, token, messages)
+
+async def deliver(token, messages):
+    with turns.carried(token):              # released on a return, an error, a cancellation
+        for message in messages:            # one request may carry several
+            try:
+                await answer(message)
+            except Exception as exc:        # an error in one message does not stop the others
+                log.error("event=answer_failed error=%s", type(exc).__name__)
+            # a CancelledError is not an Exception: it ends the loop, wherever it came from, and the
+            # messages behind it are not answered
+
+async def answer(message):
+    with turns.turn():                      # counts by itself when nobody counted it already
+        ...
+
+# in the health payload: {"inflight": 1, "inflight_oldest_s": 4.2}
+health = {"status": "ok", **health_fields(app.state)}      # reads app.state.inflight
+```
+
+A token is released only by code that runs, and a request can end before `deliver` starts. This
+middleware releases it when the request is over, background tasks included, however it ended:
+
+```python
+class ReleaseTokens:
+    def __init__(self, app, turns):
+        self.app, self.turns = app, turns
+
+    async def __call__(self, scope, receive, send):
+        tokens = scope["inflight_tokens"] = []
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            for token in tokens:
+                self.turns.end(token)       # does nothing when `carried` released it already
+
+app.add_middleware(ReleaseTokens, turns=turns)
+```
+
+- **Without it a token stays held, on a process that goes on living**, when the route raises after
+  `begin()` or returns an invalid response; when a timeout cancels the request; when the client leaves
+  before the first byte; and when a request added several background tasks and one that raised stopped
+  the ones behind it. Every later stop would then wait its whole deadline.
+- **Work that may outlive its turn opens a `turn()` of its own**, as its first step. A turn counts for
+  as long as its `with` lasts: a `gather` that raises leaves the other tasks running, and cancelling
+  an `asyncio.to_thread` does not stop its thread. With a turn of their own the delivery still counts,
+  and still once; without one the process reads 0 while they run.
+- **A task that nobody waits for takes a token of its own**, with `begin()` before the task is created,
+  and gives it back in the task's done callback; the docstring of `begin` has the three lines.
+- **A turn that raises, is cancelled or is abandoned leaves the count**, and only once. `carried` also
+  holds around the body of a streamed response that the client stops reading.
+- **One token, one task.** Of two tasks that carry the same token, the first to end releases it, and
+  the second is not counted until it opens a turn. For several messages, use one task, as above.
+- **`inflight_oldest_s` is the age of a delivery**, from its acceptance. A turn that a long task opens
+  while the delivery that created it is in flight has that delivery's age, not its own.
+- **`None` in both fields means that nobody is counting**, and it is never written as a `0`: a `0` tells
+  the supervisor that it may stop the process.
+- **The count is of one process**; add the processes up yourself if you run several.
+
+## Stopping without cutting a turn in half
+
+`cogno_sync.drain` is the mode a process enters before it stops: it refuses new deliveries, the
+channel sends them again later, and they land on the process that replaces it.
+
+```python
+from cogno_sync import drain as drain_mode
+
+drain = drain_mode.Drain(path="/run/app/drain.request",      # the supervisor writes this file
+                         refuse={"chat_a"},                  # ONLY channels that send again
+                         retry_after=30)
+
+# in the route: after the signature is verified, BEFORE the idempotency claim and the count
+if drain.refuses(channel):
+    return Response(status_code=503, headers={"Retry-After": str(drain.retry_after)})
+token = turns.begin()               # no `await` since the question; then as in the section above
+
+health = {"status": "ok", **inflight.health_fields(app.state), **drain_mode.health_fields(drain)}
+```
+
+- **`refuse` is empty by default.** A refused delivery on a channel that does not send it again is a
+  lost message, so list only the channels you have seen do it. The others are accepted during the
+  drain, and the stop waits for them.
+- **The request names one process**, by PID and start time. A file left behind by a stop that died
+  half way never drains the next process, even if it is born with the same PID.
+- **A stop that was killed can be undone**: `drain.clear_stale_request()` removes the file when its
+  writer is gone, and answers `alive` without touching it when a stop is in progress.
+- **Waiting is the supervisor's.** [`examples/graceful_stop.py`](examples/graceful_stop.py) writes
+  the request in one step, reads `draining` back, waits for `inflight` to reach 0 or for its
+  deadline, and treats a missing count as "unknown", never as "idle". It signals the process and takes
+  the request back only when the process is gone.
+- **A supervisor that is interrupted takes its request back too.** SIGTERM and SIGHUP end a program
+  without running any `finally`, so the example handles both and cancels its own wait. Only a SIGKILL
+  leaves the request behind.
+- **One supervisor at a time.** It holds an exclusive `flock` on `<request file>.lock` from before it
+  writes the request until it has removed it, and a second one is refused. Without the lock, the first
+  of two to finish would take back the request of the other. Every program that writes the request
+  must take the same lock; the kernel frees it when its holder ends, and the lock file stays.
 
 ## Install
 

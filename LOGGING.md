@@ -34,6 +34,16 @@ path, so the hot-path reasoning above does not reach them:**
   logged, `event=group_room_lock_failed` at WARNING, and it means the protected work was SKIPPED,
   not that it ran unguarded.
 
+`cogno_sync.cron` has one event, `event=cron_job_orphaned` at WARNING: a job was due and no handler
+knows its action, so it did not run and will not be enqueued again. A handler's own exception is NOT
+logged here (the job is `FAILED` in the store); log it in the handler, which knows what it was doing.
+
+`cogno_sync.drain` has one event, `event=drain_file_cleared` at WARNING: an operator undid a drain
+request whose writer was gone. Entering the mode and refusing a delivery are NOT logged here; the
+route that answers `503` is yours, and so is its line.
+
+`cogno_sync.inflight` logs nothing: it is a number to read, in your health payload.
+
 `cogno_sync.sliding_window` logs nothing. Its stores return the decision, and its Redis store
 raises instead of failing open, so the line that says "not limiting right now" is the caller's.
 
@@ -58,8 +68,11 @@ raises instead of failing open, so the line that says "not limiting right now" i
 | | `event=worker_lock_probe_failed` | the lock connection stopped answering — the lock is treated as lost and the worker stops |
 | `cogno_sync.workers.heartbeat` | `event=worker_heartbeat` | one liveness beat (INFO) — the worker is alive; carries its pass count and uptime |
 | | `event=worker_heartbeat_unwritable` | the heartbeat file could not be written — the loop keeps running; a status probe will report this worker as missing |
+| `cogno_sync.cron` | `event=cron_job_orphaned` | the handler has no code for this `action` — the job did not run and will not be enqueued again |
+| `cogno_sync.drain` | `event=drain_file_cleared` | a request file with no live writer was removed, and this process takes work again; carries the writer's `pid` (`-` when unreadable) and the file's `age_s` |
 
-The two `request_body_*` lines carry the `door=` the caller named and nothing of the request. Every
-other message carries the `key=` it acted on. **Keys are composed by the caller**, so a key can
-carry identifying data: if that is true in your system, filter or hash it in your handler — this
-library logs what it was given.
+The two `request_body_*` lines carry the `door=` the caller named and nothing of the request. The
+`cron` line carries the job's `action`, `job_id` and `tenant`, never its payload, and the `drain`
+line a PID and an age. Every other message of the coordination ports carries the `key=` it acted on.
+**Keys are composed by the caller**, so a key can carry identifying data: if that is true in your
+system, filter or hash it in your handler — this library logs what it was given.
