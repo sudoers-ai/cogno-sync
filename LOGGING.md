@@ -18,6 +18,10 @@ This library follows the Cogno house rule: **libraries emit, the host configures
 - **INFO/DEBUG** — not used on the hot-path primitives (lock, limiter, idempotency, daily cap):
   one line per request would drown the log it was meant to help.
 
+`cogno_sync.asgi` emits `event=request_body_timeout` at **INFO**: a body that never arrived is the
+client's network far more often than a fault, and it is one line per abandoned request, not one per
+request.
+
 **Two exceptions, both from the worker and room-lock pieces — which sit OFF the per-request hot
 path, so the hot-path reasoning above does not reach them:**
 
@@ -44,12 +48,15 @@ path, so the hot-path reasoning above does not reach them:**
 | | `event=claim_release_failed` | a claim will expire by TTL rather than be released |
 | `cogno_sync.daily_cap` | `event=daily_cap_error` | the ceiling is not counting right now |
 | `cogno_sync.asgi` | `event=rate_limited` | a request was answered 429 (INFO-shaped, kept at WARNING so it is visible without turning INFO on for the hot path) |
+| | `event=request_body_too_large` | `read_bounded` / `capped_body_route` answered 413: the body passed the ceiling of that `door` (`limit` in bytes) |
+| | `event=request_body_timeout` | INFO — `read_bounded` answered 408: the body did not arrive within `wait_s`, or the client left (`left=True`). From `capped_body_route`, which has no deadline, only the second |
 | `cogno_sync.group_lock` | `event=group_room_lock_failed` | a Redis error while taking or releasing the room lock — fail CLOSED: the caller is told the room is busy and runs NOTHING (a plain timeout is silent, not this event) |
 | `cogno_sync.workers.singleton` | `event=worker_lock_unavailable` | ERROR — the advisory-lock database could not be reached; the worker stands down rather than risk a second runner |
 | | `event=worker_lock_probe_failed` | the lock connection stopped answering — the lock is treated as lost and the worker stops |
 | `cogno_sync.workers.heartbeat` | `event=worker_heartbeat` | one liveness beat (INFO) — the worker is alive; carries its pass count and uptime |
 | | `event=worker_heartbeat_unwritable` | the heartbeat file could not be written — the loop keeps running; a status probe will report this worker as missing |
 
-Every message carries the `key=` it acted on. **Keys are composed by the caller**, so a key can
+The two `request_body_*` lines carry the `door=` the caller named and nothing of the request. Every
+other message carries the `key=` it acted on. **Keys are composed by the caller**, so a key can
 carry identifying data: if that is true in your system, filter or hash it in your handler — this
 library logs what it was given.

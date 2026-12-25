@@ -50,6 +50,11 @@ the safe default (guard everything). Two notes from operating this:
   read (webhooks) is usually the one you must NOT put behind an IP limiter: a provider's shared
   egress addresses collapse onto one key and real messages get 429s the sender may never retry.
   Bound those with `read_capped_body` and your own per-account budget instead.
+- A **login does not bound a body.** FastAPI reads the whole body of a route that declares a
+  model before it runs the auth dependency, so a stranger's body is buffered in full on its way to
+  the 401. Give such a router `route_class=capped_body_route(limit, door=…)`; a route that reads
+  the request itself calls `read_bounded` with a limit of its own. The limits are yours: size each
+  from what the route is for.
 - `trusted_proxy_hops` must match your real topology. Too low and a caller can forge a fresh
   identity per request; too high and everyone collapses onto the proxy's address.
 
@@ -58,6 +63,9 @@ the safe default (guard everything). Two notes from operating this:
 Every WARNING in `LOGGING.md` means *a guard you configured is not running right now*. Alert on
 them. `DailyCap.hit` returning `0` is the same statement in a return value — treat it as
 "unknown", let the caller through, and count it.
+
+Two lines of `cogno_sync.asgi` are not in that class: `event=rate_limited` and
+`event=request_body_too_large` say that a guard RAN and refused a request.
 
 One exception: `event=group_room_lock_failed` (`group_lock`, below) means the opposite — the
 protected work was SKIPPED, not that it ran unguarded. See section 5.

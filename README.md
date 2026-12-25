@@ -115,6 +115,25 @@ apps in one runtime can differ.
 for the unauthenticated routes where the signature can only be verified *after* the payload is
 read, and where `await request.body()` would buffer an unbounded stream into the worker's heap.
 
+Two more shapes of the same read, for when the route wants the answer already written:
+
+```python
+from cogno_sync.asgi import read_bounded, capped_body_route
+
+# a route that reads its own body: 413 past the limit, 408 when it takes too long to arrive
+body, refused = await read_bounded(request, limit=64 * 1024, door="upload", wait_s=10)
+if refused is not None:
+    return refused
+
+# a FastAPI router whose routes take a pydantic model: the framework reads the WHOLE body before
+# it validates it, and before the auth dependency runs, so the ceiling goes in front of both
+router = APIRouter(route_class=capped_body_route(64 * 1024, door="signup"))
+```
+
+`door` is your own literal, for the log line. `capped_body_route` needs FastAPI
+(`pip install "cogno-sync[fastapi]"`), imported only when it is called; everything else in the
+module needs Starlette alone.
+
 ## A lock that fails CLOSED
 
 The four ports above fail open — the right trade on a request path. For a shared resource that
@@ -168,6 +187,7 @@ The loop body and its supervisor are yours to write; this is only the lock and t
 pip install cogno-sync                # zero hard dependencies
 pip install "cogno-sync[redis]"       # the cross-worker adapters
 pip install "cogno-sync[asgi]"        # the middleware + body cap
+pip install "cogno-sync[fastapi]"     # the capped route class (brings Starlette with it)
 pip install "cogno-sync[postgres]"    # the worker singleton lock (psycopg)
 pip install -e ".[dev]"               # tests + lint + type-check
 ```

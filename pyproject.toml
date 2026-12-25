@@ -21,8 +21,8 @@ classifiers = [
     "Operating System :: OS Independent",
     "Typing :: Typed",
 ]
-# Zero hard dependencies: the in-process defaults are stdlib-only. Redis and Starlette are
-# lazy-imported behind the extras below, so importing this package needs neither.
+# Zero hard dependencies: the in-process defaults are stdlib-only. Redis, Starlette and FastAPI
+# are lazy-imported behind the extras below, so importing this package needs none of them.
 dependencies = []
 
 [project.urls]
@@ -33,6 +33,7 @@ Issues = "https://github.com/sudoers-ai/cogno-sync/issues"
 [project.optional-dependencies]
 redis = ["redis>=5.0"]
 asgi = ["starlette>=0.36"]
+fastapi = ["fastapi>=0.110"]    # asgi.capped_body_route (brings Starlette with it)
 postgres = ["psycopg>=3.1"]     # the worker singleton lock (pg_try_advisory_lock)
 dev = [
     "pytest>=8.0",
@@ -40,6 +41,7 @@ dev = [
     "pytest-cov>=5.0",
     "redis>=5.0",       # the Redis adapters' own tests use fakes; this covers client_from_url
     "starlette>=0.36",  # the ASGI middleware + body-cap tests
+    "fastapi>=0.110",   # the capped route class tests
     "httpx>=0.24",      # starlette.testclient
     "psycopg>=3.1",     # the worker singleton lock tests import psycopg
     "ruff>=0.5",
