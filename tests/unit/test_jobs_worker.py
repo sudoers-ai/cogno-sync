@@ -323,6 +323,23 @@ async def test_no_send_is_started_that_the_claim_could_not_outlast(caplog):
     assert max(Counter(first.sent + second.sent).values()) == 1
 
 
+async def test_the_time_the_claim_took_to_answer_is_time_the_claim_has_lost(caplog):
+    """The lease runs from inside ``due``. Read after it, the clock would promise what is already gone,
+    and the send would outlast the claim."""
+    clock = Clock()
+
+    class Slowly(InMemoryReminderStore):
+        async def due(self, now):
+            claimed = await super().due(now)
+            clock.t += 21
+            return claimed
+    store, sender = await filled(store=Slowly(lease_s=30, clock=clock)), Sender()
+    assert await worker(store, sender, clock=clock, max_send_s=10).tick() == 0
+    assert sender.sent == [] and "event=reminder_claim_expired left=1" in caplog.text
+    store, sender = await filled(store=Slowly(lease_s=30, clock=clock)), Sender()
+    assert await worker(store, sender, clock=clock, max_send_s=8).tick() == 1, "8 seconds still fit"
+
+
 async def test_a_send_that_hangs_is_cut_and_counts_as_no_answer(caplog):
     store, sender = await filled(row("a"), row("b")), Sender(lambda r: asyncio.sleep(60), SendOutcome(True))
     assert await asyncio.wait_for(worker(store, sender, max_send_s=0.02, max_attempts=1).tick(), 5) == 1

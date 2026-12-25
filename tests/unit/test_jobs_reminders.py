@@ -322,6 +322,18 @@ async def test_the_views_are_of_one_tenant_soonest_first():
     assert await store.scheduled_pending("acme", "bia", limit=-1) == []
 
 
+async def test_what_a_person_still_has_to_receive_is_of_one_tenant():
+    """The same person, known to two tenants by the same id: nothing but the tenant tells the rows apart."""
+    store = InMemoryReminderStore()
+    for tenant in ("acme", "globex"):
+        await store.add(row(f"r-{tenant}", tenant=tenant, kind=rem.KIND_SCHEDULED_SEND, sender_id="bia"))
+    for tenant in ("acme", "globex"):
+        assert [r.reminder_id for r in await store.pending(tenant, "ana")] == [f"r-{tenant}"]
+        assert [r.reminder_id for r in await store.pending(tenant, "ana", id_prefix="r-")] == [f"r-{tenant}"]
+        assert [r.reminder_id for r in await store.scheduled_pending(tenant, "bia")] == [f"r-{tenant}"]
+    assert await store.pending("", "ana") == []
+
+
 async def test_the_list_filters_by_status_and_counts_before_paging():
     store = InMemoryReminderStore()
     ends = ["pending", "delivered", "abandoned", "rehearsed", "pending"]
