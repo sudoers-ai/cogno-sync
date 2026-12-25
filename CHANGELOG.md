@@ -92,8 +92,8 @@
   still sent, and `Reminder.late_s` says by how much. An occurrence past the `until` of its task is closed and
   never sent, whoever wrote its row. An `add` over a row that ended is ignored and said
   (`event=reminder_add_ignored`), but for the next occurrence of its task. `due_at` has one form, a naive hour, and `add`
-  raises for any other. What a deployment MUST have, the six ways a message may still arrive twice, and
-  what happens after an outage are in section 9 of `docs/HOST_INTEGRATION.md`. **This widens
+  raises for any other. What a deployment MUST have, the six ways a message may still arrive twice,
+  what happens after an outage, and how to move a table and a loop that already exist are in section 9 of `docs/HOST_INTEGRATION.md`. **This widens
   what the library owns**: it now also decides when a message to a person is due, and how its sending
   ended.
 - `LOGGING.md` is compared with the code by a test, in both directions.

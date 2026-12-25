@@ -220,11 +220,12 @@ reminder is not lost, not early, not another company's, and not sent after it wa
       write, and never a delete and then an insert.
 - [ ] **`get` reads the primary**, not a replica and not a cache.
 - [ ] **`lease_s=300`** in the store, and **`max_send_s=200`** in the worker: longer than the channel's own timeout.
-- [ ] **What stops the loop waits more than 7 seconds** (`stop_grace_s` 5 and `settle_grace_s` 2): the
-      `shutdown_timeout_s` of the `TaskSpawner`, or the stop timeout of the service unit. 10 is a good number.
+- [ ] **What stops the loop waits 15 seconds**: the `shutdown_timeout_s` of the `TaskSpawner`, or the stop
+      timeout of the service unit. The worker takes up to 7 (`stop_grace_s` 5 and `settle_grace_s` 2), and
+      `run_worker` up to 12, because it first gives the loop 5 of its own to end by itself.
 - [ ] **The database driver has a query timeout and a connection timeout**, both far below `lease_s`.
 - [ ] **A repeating task is one `add`**, when it is created, and `tasks=` in the worker; plus a sweep, at
-      start-up and every hour, for the active tasks that have no pending row.
+      start-up and every hour, for the active tasks that have no pending row, counted from the hour that ended.
 - [ ] **The supervisor starts the process again on exit codes 1, 3 and 4.**
 - [ ] **Somebody is told of every ERROR line** of `cogno_sync.jobs` and `cogno_sync.workers`, and of a heartbeat
       that is stale or stuck.
@@ -246,6 +247,10 @@ reminder is not lost, not early, not another company's, and not sent after it wa
   `ON CONFLICT (reminder_id) DO UPDATE SET … WHERE reminders.tenant_id = EXCLUDED.tenant_id`. When no row
   comes back, raise. An upsert that writes `tenant_id = EXCLUDED.tenant_id` hands one company's row to
   another.
+- **An id that has the company in it**: `reminder_id=f"{tenant_id}:{visit_id}"`, and the same for a `task_id` you
+  make yourself (`scheduled_task_id` and `action_task_id` have it already). Two companies may both have a visit
+  number 1. With the bare number the `add` of the second one raises, and ITS reminder is the one that never
+  goes out.
 - **An `add` that knows the next occurrence.** A row that ended is not revived, and `add` logs that it
   ignored the call, with one exception (`is_next_occurrence`): a later hour of the same repeating task
   starts its row afresh, pending, with no attempts, no error and no doubt.
@@ -286,7 +291,7 @@ this is the order: the first two change nothing in the store.
   of the batch waits for the next claim (`event=reminder_claim_expired`), so bound how many rows `due`
   returns.
 - **Whatever stops the loop waits longer than `stop_grace_s + settle_grace_s`**: the `shutdown_timeout_s` of
-  a `TaskSpawner`, the stop timeout of the service unit.
+  a `TaskSpawner`, the stop timeout of the service unit. Over `run_worker`, add the `stop_grace_s` of its own.
 - **The worker always needs `get(reminder_id, tenant_id)`**, from the first step; `release` comes with the claim,
   and `rearm` with `tasks=`.
 - **A store call has no limit here.** Give your database driver two: one for a query (`statement_timeout`)
@@ -315,7 +320,21 @@ Nothing has a window after which it is dropped, and nothing is replayed in a row
 
 - **A reminder that is not a task is sent, once, however late.** `reminder.late_s` says by how many seconds
   when the sender is called: the library's senders take `text=`, a function of the reminder, so that your words
-  can say "this was for Tuesday". `event=reminder_sent` and `on_sent` have it too.
+  can say "this was for Tuesday". `event=reminder_sent` and `on_sent` have it too. When a late one is worth
+  nothing (a visit that has passed), the sender refuses it by its age, and for good. The row ends as abandoned,
+  and `on_abandoned_row` has the reason, to tell whoever asked for it:
+
+  ```python
+  from cogno_sync.jobs.senders import RoutingReminderSender, SendOutcome
+
+
+  class InTime(RoutingReminderSender):
+      async def send_outcome(self, reminder):
+          if reminder.late_s > 86400:
+              return SendOutcome(False, "other", permanent=True, reason="too_late")
+          return await super().send_outcome(reminder)
+  ```
+
 - **A repeating task fires once, at its normal hour** (`hour_to_send`, with `tasks=`). Down over ONE occurrence,
   that one is sent late while it is nearer than the next: the message of 08:00 goes out at 08:20 and at 15:00,
   and at 22:00 the task waits for the morning. Down over several, a month of them, the last one goes out only
@@ -372,9 +391,68 @@ If a second message would do harm, give your channel an idempotency key made of 
   (`cancel`). Before each occurrence the worker reads the record too, so a row that was left behind is closed
   (`event=reminder_withdrawn reason=task_ended`, status `abandoned`) and not sent. To resume it, the record
   and then an `add` with the next hour.
+- **To change its rule, two writes in this order too**: the record, then an `add` with the next hour of the NEW
+  rule, which moves the row that waits. Without the `add`, the task fires once more at the old hour. Done the
+  other way round, an occurrence that ends between the two writes takes the old rule again.
+
+  ```python
+  import random
+
+  from cogno_sync.jobs.recurring import draw_due, next_occurrence
+
+
+  async def change_rule(tasks, reminders, task, rule, now, row_of):
+      changed = await tasks.update_action_fields(task.task_id, task.tenant_id, task.action, rule=rule)
+      if changed is not None and changed.status == "active":
+          due_at = draw_due(changed.rule, next_occurrence(changed.rule, now), random)
+          await reminders.add(row_of(changed, due_at))    # yours: the Reminder of this task at that hour
+      return changed                                      # None: nothing was changed
+  ```
+
 - **A sweep at start-up and every hour.** A process that stops between the end of one occurrence and the next
-  write ends the series. Find the active tasks, and `add` the next hour only for those whose row is not there
-  or has ended (`there is None or there.sent`): over a pending row it would move an occurrence that is due.
+  write ends the series. For each active task whose row is not there or has ended, `add` the next hour; over a
+  pending row it would move an occurrence that is due. Count it from the hour that ENDED, not from now: a
+  process that is back at 08:18 would otherwise skip the 08:00 of that day, and no line would say so. The worker
+  then decides whether that hour is still worth sending. Nothing is added past the `until` of the task. An hour
+  past it, whoever wrote it, is closed by the worker and not sent (`reason=task_ended`).
+
+  ```python
+  import random
+
+  from cogno_sync.jobs.recurring import draw_due, next_occurrence, task_reminder_id
+
+
+  async def sweep(active_tasks, reminders, now, row_of):
+      for task in active_tasks:
+          there = await reminders.get(task_reminder_id(task.task_id), task.tenant_id)
+          if there is not None and not there.sent:
+              continue
+          ended = now if there is None else there.due_at
+          due_at = draw_due(task.rule, next_occurrence(task.rule, ended), random)
+          if task.until is None or due_at <= task.until:
+              await reminders.add(row_of(task, due_at))
+  ```
+
+### Moving a table and a loop you already have
+
+1. **The store.** `add` as written above, with its two conditions. `release` and `rearm` are new: write them. `get`
+   reads the primary: a replica that is behind still has the row somebody cancelled, and it is SENT; one that
+   does not have the row yet makes the worker take it for cancelled, and it waits for another claim.
+2. **`tasks=` in the worker**, and in the same release the code that deleted a row and inserted the next one goes
+   away. With both, a task that was cancelled comes back.
+3. **The sweep, the age and the limits.** The sweep above, counted from the hour that ended; the sender that refuses
+   what is too late, before the first pass over a table with old rows in it; the query and connection timeouts of
+   the driver.
+
+Then, against a real database (the tests of this library run on a store in memory and on one in a file, and
+cannot see what yours does):
+
+- **Cancel from another connection**, committed right before the worker's `get`: nothing is sent. And again after
+  the message left, right before the `rearm`: the row does not come back.
+- **Two processes** over one table with some hundred due rows: each row is sent once.
+- **`due_at` comes back identical**, to the microsecond and with no time zone: what `add` wrote, `due` and `get`
+  answer, and `WHERE due_at = …` finds. If `due` and `get` read it differently, the row looks moved each time and
+  never leaves; if the `WHERE` does not find it, no settle matches, and the message is sent again at every claim.
 
 ## 10. What stays out of the library
 

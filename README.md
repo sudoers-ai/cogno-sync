@@ -334,7 +334,7 @@ class PrintSender:
 
 async def main():
     store = InMemoryReminderStore()         # yours, in production: it must survive a restart
-    await store.add(Reminder(reminder_id="r1", tenant_id="acme", recipient="ana",
+    await store.add(Reminder(reminder_id="acme:r1", tenant_id="acme", recipient="ana",
                              due_at=clock.now() - timedelta(minutes=1), summary="The kettle is on."))
     worker = ReminderWorker(store, PrintSender(), now_fn=clock.now, max_attempts=5, max_send_s=20)
     print(await worker.tick(), "sent;", await worker.tick(), "left")     # or: worker.run(interval_s=30)

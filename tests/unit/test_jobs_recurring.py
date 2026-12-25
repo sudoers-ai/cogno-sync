@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import random
+import textwrap
 from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -322,6 +324,16 @@ async def test_a_task_armed_from_the_hooks_fires_every_time_it_is_due(text, fail
 MONDAY = datetime(2031, 5, 5)
 
 
+def guide(name: str, change=lambda source: source) -> dict:
+    """What the example of ``docs/HOST_INTEGRATION.md`` that defines ``name`` leaves behind when it is run."""
+    text = (Path(__file__).resolve().parents[2] / "docs" / "HOST_INTEGRATION.md").read_text(encoding="utf-8")
+    [source] = [block for block in (part.split("```")[0] for part in text.split("```python\n")[1:])
+                if f" {name}(" in block]
+    left: dict = {}
+    exec(change(textwrap.dedent("  " + source.lstrip())), left)      # noqa: S102 — our own document
+    return left
+
+
 class Copies(InMemoryReminderStore):
     """Hands out copies and takes a turn of the loop on every call, as a database does."""
 
@@ -351,6 +363,10 @@ def first(rule_text: str = "daily 08:00", tid: str = "t1", after: datetime = MON
 
 def at_eight(tid: str = "t1") -> ScheduledTask:
     return task(tid, rule=rule("daily 08:00"))
+
+
+def row_of(of: ScheduledTask, due_at: datetime) -> Reminder:
+    return first(tid=of.task_id, due_at=due_at)
 
 
 async def cancel(tasks, reminders, order, tid="t1"):
@@ -472,7 +488,7 @@ async def test_and_an_add_in_a_hook_brings_a_cancelled_task_back_every_day():
 def test_repeating_tasks_fire_every_time_they_should_and_never_after_they_were_cancelled():
     """The property over 40 seeded weeks in virtual time: two workers, slow sends that also fail, hooks
     that fail, tasks cancelled, paused, resumed and moved at any moment, and the hourly sweep of the guide."""
-    totals = Counter()
+    totals, the_sweep = Counter(), guide("sweep")["sweep"]
     for seed in range(40):
         r = random.Random(seed)
 
@@ -500,11 +516,8 @@ def test_repeating_tasks_fire_every_time_they_should_and_never_after_they_were_c
 
             async def sweep():
                 while True:
-                    for i in ids:
-                        if (await tasks.get(i, "acme")).status == "active":
-                            there = await store.get(rec.task_reminder_id(i), "acme")
-                            if there is None or there.sent:
-                                await store.add(first((await tasks.get(i, "acme")).rule.canonical(), i, now()))
+                    active = [t for t in [await tasks.get(i, "acme") for i in ids] if t.status == "active"]
+                    await the_sweep(active, store, now(), row_of)
                     await asyncio.sleep(3600)
 
             async def person():
@@ -843,6 +856,74 @@ def test_no_occurrence_is_sent_after_the_end_of_its_task(caplog):
         sent += len(out)
     assert sent > 200
     assert "event=reminder_withdrawn id=sched_task:t1 tenant=acme reason=task_ended" in caplog.text
+
+
+@pytest.mark.parametrize("counted_from, monday_and_tuesday", [("there.due_at", [0, 1]), ("now", [0])])
+async def test_the_sweep_of_the_guide_loses_no_occurrence_to_a_crash(counted_from, monday_and_tuesday):
+    """The process died on Monday between the end of the occurrence and the next write, and is back on Tuesday
+    at 08:18. Counted from now, the hour of Tuesday would disappear and no line would say so."""
+    sweep = guide("sweep", lambda source: source.replace("there.due_at", counted_from))["sweep"]
+    store, out, back = InMemoryReminderStore(), [], MONDAY + timedelta(days=1, hours=8, minutes=18)
+    tasks, ends = InMemoryScheduledTaskStore(), replace(at_eight(), until=MONDAY + timedelta(days=1, hours=9))
+    await tasks.add(ends)
+
+    class Sender:
+        async def send_outcome(self, reminder):
+            out.append((reminder.due_at - MONDAY).days)
+            return SendOutcome(True)
+
+    async def one_pass(now, **over):
+        await sweep([ends], store, now, row_of)
+        w = ReminderWorker(store, Sender(), now_fn=lambda: now, max_attempts=3, max_send_s=5, **over)
+        await w.tick()
+    await one_pass(MONDAY)
+    await one_pass(MONDAY + timedelta(hours=8))         # with no `tasks=`: nobody writes the next one
+    for minutes in range(0, 3 * 1440, 30):
+        await one_pass(back + timedelta(minutes=minutes), tasks=tasks)
+    assert out == monday_and_tuesday
+    there = await store.get(rec.task_reminder_id("t1"), "acme")
+    assert there.sent and there.due_at <= ends.until, "and past its last day the sweep adds nothing"
+
+
+async def test_a_rule_that_changed_fires_at_its_new_hour_when_the_add_comes_after_the_change():
+    change, store, tasks = guide("change_rule")["change_rule"], InMemoryReminderStore(), InMemoryScheduledTaskStore()
+    await tasks.add(at_eight())
+    await store.add(first())
+    noon, out = MONDAY + timedelta(hours=12), []
+    assert await change(tasks, store, await tasks.get("t1", "acme"), "daily 7pm", noon, row_of) is None
+    assert (await store.get(rec.task_reminder_id("t1"), "acme")).due_at.hour == 8, "an unreadable rule moves nothing"
+    assert await change(tasks, store, await tasks.get("t1", "acme"), "daily 19:00", noon, row_of)
+
+    class Sender:
+        async def send_outcome(self, reminder):
+            out.append(reminder.due_at)
+            return SendOutcome(True)
+    for hour in range(48):
+        w = ReminderWorker(store, Sender(), now_fn=lambda: MONDAY + timedelta(hours=12 + hour), max_attempts=3,
+                           max_send_s=5, tasks=tasks)
+        await w.tick()
+    assert out == [MONDAY + timedelta(days=d, hours=19) for d in (0, 1)]
+
+
+async def test_the_sender_of_the_guide_gives_up_on_a_reminder_that_is_days_late():
+    said, told = [], []
+
+    class Channel:
+        async def send(self, recipient, message):
+            said.append(message)
+            return SendOutcome(True)
+
+    class InTime(guide("InTime", lambda source: source.replace("RoutingReminderSender", "ChannelReminderSender"))[
+            "InTime"]):
+        async def on_abandoned_row(self, reminder, reason):
+            told.append((reminder.reminder_id, reason))
+    store, back = InMemoryReminderStore(), MONDAY + timedelta(days=3)
+    await store.add(Reminder("acme:1", "acme", MONDAY, "ana", "the visit of Monday"))
+    await store.add(Reminder("acme:2", "acme", back - timedelta(hours=1), "ana", "the visit of today"))
+    w = ReminderWorker(store, InTime(Channel(), message=str), now_fn=lambda: back, max_attempts=3, max_send_s=5)
+    assert [await w.tick(), await w.tick()] == [1, 0]
+    assert said == ["the visit of today"] and told == [("acme:1", "too_late")]
+    assert (await store.get("acme:1", "acme")).status == "abandoned"
 
 
 @pytest.mark.parametrize("night, hours_that_day", [
