@@ -773,6 +773,87 @@ async def test_the_memory_is_bounded_and_zero_is_none():
         assert sender.sent == again
 
 
+WRITES = ("mark_sent", "mark_abandoned", "bump_attempt")
+
+
+def _failing_on(poisoned, calls=WRITES, *, slow=0.0):
+    """A store that never manages these calls for these rows, and says so after ``slow`` seconds."""
+    def failing(name):
+        async def call(self, reminder_id, *args):
+            if reminder_id in poisoned:
+                await asyncio.sleep(slow)
+                raise ConnectionError()
+            return await getattr(InMemoryReminderStore, name)(self, reminder_id, *args)
+        return call
+    return type("Poisoned", (InMemoryReminderStore,), {name: failing(name) for name in calls})
+
+
+def test_rows_that_cannot_be_written_delay_nobody_else_beyond_a_tick(caplog):
+    """The property over 200 seeded stores. ONE poisoned row: every other row goes out in the very pass that
+    claims it. Several: three more of them are known after each pass, and the others are behind none."""
+    several = 0
+    for seed in range(200):
+        r = random.Random(seed)
+        n, k = r.randint(2, 25), r.choice([1, 1, 2, 5, 9])
+        ids = [f"r{i}" for i in range(n)]
+        bad = set(r.sample(ids, min(k, n - 1)))
+        calls = r.choice([WRITES, ("get",), ("mark_sent",), (*WRITES, "get", "release")])
+        caplog.clear()
+
+        async def one():
+            clock = asyncio.get_running_loop().time
+            store = await filled(*[row(i, tenant=f"t{r.randint(0, 3)}") for i in ids],
+                                 store=_failing_on(bad, calls, slow=r.choice([0, 2]))(lease_s=300, clock=clock))
+            sender = Sender(*[r.choice([SendOutcome(True), SendOutcome(True), FAIL]) for _ in range(9 * n)])
+            w = worker(store, sender, clock=clock, max_attempts=1, max_send_s=100)
+            passes = 0
+            while passes < 20 and not all(store._by_id[i].sent for i in ids if i not in bad):
+                passes += 1
+                with contextlib.suppress(ConnectionError):
+                    await w.tick()
+                await asyncio.sleep(1)
+            assert passes <= 1 + len(bad) // 3, (seed, passes, len(bad))
+            await store.add(row("new"))                 # and what comes later is not behind them either
+            while not store._by_id["new"].sent and passes < 30:
+                passes += 1
+                with contextlib.suppress(ConnectionError):
+                    await w.tick()
+                await asyncio.sleep(1)
+            assert passes <= 2 + len(bad) // 3, (seed, passes, len(bad))
+            assert set(Counter(i for i in sender.sent if i not in bad).values()) == {1}, seed
+            return passes
+        several += virtual_time.run(one()) > 1
+        named = {m.getMessage().split()[1][3:] for m in caplog.records
+                 if "event=reminder_store_failed" in m.getMessage() and m.levelno == logging.ERROR}
+        assert named <= bad and (named or calls == ("mark_sent",)), seed
+    assert several > 20, "some of them needed the second pass"
+
+
+def test_when_the_store_writes_nothing_at_all_a_pass_sends_three_and_stops():
+    async def one(readable):
+        ids = [f"r{i}" for i in range(12)]
+        store = await filled(*map(row, ids), store=_failing_on(ids, (*WRITES, "release", *([] if readable else ["get"])))())
+        sender = Sender()
+        with pytest.raises(ConnectionError):
+            await worker(store, sender).tick()
+        return sender.sent
+    assert virtual_time.run(one(True)) == ["r0", "r1", "r2"], "and those three are remembered as sent"
+    assert virtual_time.run(one(False)) == [], "with nothing to be read, nothing is sent"
+
+
+async def test_a_row_that_can_be_written_again_takes_its_place_again():
+    bad = {"a"}
+    store, sender = await filled(row("a"), row("b"), store=_failing_on(bad)()), Sender(FAIL)
+    w = worker(store, sender, max_attempts=9)
+    with pytest.raises(ConnectionError):
+        await w.tick()
+    store._claims.clear()
+    bad.clear()
+    for _ in range(2):
+        await w.tick()
+    assert sender.sent == ["a", "b", "b", "a", "a", "b"]
+
+
 async def test_a_settle_that_is_cut_leaves_the_row_known_as_sent():
     class Hangs(InMemoryReminderStore):
         hang = True

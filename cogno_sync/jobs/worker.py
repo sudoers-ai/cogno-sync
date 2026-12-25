@@ -35,11 +35,15 @@ Every other way is closed here, and each has a test:
 * *your code after a send*: the row is settled BEFORE ``on_sent`` runs, and an error there, or no answer
   in ``hook_timeout_s``, is only logged.
 * *a store that repeats itself*: a row that is terminal, or appears twice in a batch, is skipped.
+
+**One row stops nobody else**: not one whose send hangs, nor one the store cannot write (:meth:`tick
+<ReminderWorker.tick>`).
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 import time
@@ -56,8 +60,10 @@ from cogno_sync.workers.heartbeat import watched
 log = logging.getLogger(__name__)
 
 
-#: How many rows the worker remembers as changed since they were claimed.
-_CHANGED = 1000
+#: How many rows the worker remembers as changed since they were claimed, and how many as failing.
+_REMEMBERED = 1000
+#: How many rows in a row the store may fail on before the failure is the store's and the pass ends.
+_STORE_DOWN = 3
 #: How long a pass may take when the store does not say how long it claims for.
 _NO_LEASE_PASS_S = 600.0
 
@@ -141,6 +147,8 @@ class ReminderWorker:
         self._unsettled: "OrderedDict[tuple[str, str, datetime], None]" = OrderedDict()
         #: What :meth:`_look` read in a row that had changed, for the next time it is claimed.
         self._changed: "OrderedDict[tuple[str, str, datetime], tuple[object, ...]]" = OrderedDict()
+        #: The rows the store failed on the last time. They go last.
+        self._failing: "OrderedDict[tuple[str, str, datetime], None]" = OrderedDict()
         self._lease_s, self._max_send_s = self._bounds(max_send_s, unclaimed_store is True)
 
     def _bounds(self, max_send_s: "Optional[float]", unclaimed: bool,
@@ -167,9 +175,14 @@ class ReminderWorker:
     async def tick(self, now: "Optional[datetime]" = None) -> int:
         """Send every reminder that is due. Returns how many were delivered.
 
-        A failed send stays in the queue until ``max_attempts``. A store that fails ends the pass and
-        raises: what was not sent comes back when its claim ends. Whoever was abandoned before that is
-        still told to ``on_abandoned``; a cancellation tells nobody."""
+        A failed send stays in the queue until ``max_attempts``.
+
+        **One row the store cannot read or write holds nobody else.** It is said
+        (``event=reminder_store_failed``), the rows behind it go on, it goes last from then on, and the pass
+        raises that error when it ends. Three such rows with none in between that worked are read as the
+        store itself failing: the pass ends there, so that nothing more is sent that could not be settled,
+        and what was not sent goes back to the queue. Whoever was abandoned before that is still told to
+        ``on_abandoned``; a cancellation tells nobody."""
         abandoned: "dict[str, dict[str, int]]" = {}
         with watched("reminders", 2 * self._lease_s if self._lease_s is not None else _NO_LEASE_PASS_S):
             try:
@@ -186,7 +199,9 @@ class ReminderWorker:
         until = math.inf if self._lease_s is None else started + self._lease_s
         # What each row said when it was claimed is taken NOW: a store may hand out its own objects.
         rows = [(r, (r.tenant_id, r.reminder_id, r.due_at), asked_for(r)) for r in await self._store.due(now)]
-        delivered = 0
+        rows.sort(key=lambda claim: claim[1] in self._failing)
+        delivered = in_a_row = 0
+        failure: "Optional[Exception]" = None
         seen: "set[tuple[str, str, datetime]]" = set()
         for i, (r, key, claimed) in enumerate(rows):
             why = ("no_tenant" if not r.tenant_id else "terminal" if r.sent
@@ -195,19 +210,46 @@ class ReminderWorker:
                 log.error("event=reminder_refused id=%s reason=%s — not sent", r.reminder_id, why)
                 continue
             seen.add(key)
-            if key not in self._unsettled:      # one that left is only settled
-                there = await apart(None, self._look, key, claimed, until)
-                if there is None:
-                    continue
-                r = there
-            if self._max_send_s is not None and until - self._clock() <= self._max_send_s:
-                log.warning("event=reminder_claim_expired left=%d — the claim could end before the next "
-                            "send does; the rest waits for the next claim", len(rows) - i)
-                break
-            rehearse = r.tenant_id in rehearsed and r.kind not in self._rehearse_except
-            left: "asyncio.Future[None]" = asyncio.get_running_loop().create_future()
-            delivered += await self._whole(self._deliver(r, key, rehearse, abandoned, left), left)
+            try:
+                if key not in self._unsettled:      # one that left is only settled
+                    there = await apart(None, self._look, key, claimed, until)
+                    if there is None:
+                        continue
+                    r = there
+                if self._max_send_s is not None and until - self._clock() <= self._max_send_s:
+                    log.warning("event=reminder_claim_expired left=%d — the claim could end before the next "
+                                "send does; the rest waits for the next claim", len(rows) - i)
+                    break
+                rehearse = r.tenant_id in rehearsed and r.kind not in self._rehearse_except
+                left: "asyncio.Future[None]" = asyncio.get_running_loop().create_future()
+                delivered += await self._whole(self._deliver(r, key, rehearse, abandoned, left), left)
+            except Exception as exc:  # noqa: BLE001 — only the store raises here; raised again below
+                log.error("event=reminder_store_failed id=%s tenant=%s error=%s — this row goes last from now "
+                          "on", r.reminder_id, r.tenant_id, type(exc).__name__)
+                failure = failure or exc
+                in_a_row += 1
+                self._failing[key] = None
+                while len(self._failing) > _REMEMBERED:
+                    self._failing.popitem(last=False)
+                if in_a_row == _STORE_DOWN:
+                    await self._give_back([other for _r, other, _c in rows[i + 1:]], until)
+                    break
+            else:
+                in_a_row = 0
+                self._failing.pop(key, None)
+        if failure is not None:
+            raise failure
         return delivered
+
+    async def _give_back(self, keys: "list[tuple[str, str, datetime]]", until: float) -> None:
+        """End the claims of the rows nobody got to, so that they do not wait for a lease behind the ones the
+        store fails on. A claim it cannot end does end by itself."""
+        release = getattr(self._store, "release", None)
+        for _tenant, reminder_id, due_at in keys:
+            if release is None or self._clock() >= until:
+                return
+            with contextlib.suppress(Exception):
+                await apart(None, release, reminder_id, due_at)
 
     async def _look(self, key: "tuple[str, str, datetime]", claimed: "tuple[object, ...]",
                     until: float) -> "Optional[Reminder]":
@@ -224,7 +266,7 @@ class ReminderWorker:
         if not why and asked_for(r) not in (claimed, before):
             why = "changed"
             self._changed[key] = asked_for(r)
-            while len(self._changed) > _CHANGED:
+            while len(self._changed) > _REMEMBERED:
                 self._changed.popitem(last=False)
             release = getattr(self._store, "release", None)
             if release is not None and self._clock() < until:       # after it, the claim may be another's

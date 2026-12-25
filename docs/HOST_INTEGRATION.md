@@ -233,6 +233,10 @@ brings to it:
   store asks `wall_hour(due_at)` before it writes, and `clock.to_wall(instant)` turns an instant into one.
   `WallClock(name)` is the zone, and an unknown one raises; `fallback=` keeps running in another, with a
   warning, and then every hour is wrong by the difference.
+- **What a row that cannot be written means.** The worker says which one it is
+  (`event=reminder_store_failed id=`), sends the others and leaves that one for last. It does not repair it:
+  a message that left and whose row cannot be settled stays pending, and this worker alone knows not to send
+  it again. Alert on the line. After three such rows in a row the pass ends: that is the database.
 - **A sender.** `send_outcome` answers with a class of error, never its text. `permanent=True` gives up at
   once; `self_settled=True` says the sender wrote the end of the row itself. `RoutingReminderSender` sends
   on the channel your directory records for the person, and sends nothing when no channel is known.

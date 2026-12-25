@@ -12,7 +12,8 @@ This library follows the Cogno house rule: **libraries emit, the host configures
 - **ERROR** — something that should run does not, or was refused, until somebody acts.
   `event=worker_lock_unavailable` (`workers.singleton`): the advisory-lock database cannot be
   reached and the worker stands DOWN rather than risk a second runner. In `cogno_sync.jobs`:
-  `event=reminder_tick_failed` (a whole pass broke), `event=reminder_refused` and
+  `event=reminder_tick_failed` (a whole pass broke), `event=reminder_store_failed` (one row the store cannot read or
+  write), `event=reminder_refused` and
   `event=reminder_channel_refused` (a row or a channel that must not be used was handed over). In
   `cogno_sync.workers.runner`: `event=worker_died`, `event=worker_failed` and
   `event=worker_lock_lost`, a loop that is not running any more. `event=worker_pass_stuck`
@@ -127,7 +128,8 @@ every log call and every `raise` of the package.
 | | `event=reminder_on_sent_failed` | the message left and is settled, and your `on_sent` raised, or did not end within `hook_timeout_s` (`error=TimeoutError`): it may not be counted, nor the next occurrence armed |
 | | `event=reminder_abandon_notice_row_failed` | the sender's own notice about an abandoned row raised, or did not end within `hook_timeout_s` |
 | | `event=reminder_abandon_notice_failed` | your `on_abandoned` raised for this tenant, or did not end within `hook_timeout_s` |
-| | `event=reminder_tick_failed` | ERROR — a whole pass raised; the loop goes on |
+| | `event=reminder_store_failed` | ERROR — the store failed on this row (`error=` is the class). The rows behind it go on, and it goes last from now on. The same `id=` in every pass is a row somebody must look at: nothing it needs written is written |
+| | `event=reminder_tick_failed` | ERROR — the store failed on a row, on three in a row (it ended the pass), or on the claim itself; or something else of the pass raised. The loop goes on |
 | | `event=reminder_tick_hook_failed` | your `on_tick` raised; the loop goes on |
 | `cogno_sync.drain` | `event=drain_file_cleared` | a request file with no live writer was removed, and this process takes work again; carries the writer's `pid` (`-` when unreadable) and the file's `age_s` |
 
