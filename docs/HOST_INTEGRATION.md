@@ -92,8 +92,22 @@ Two public surfaces trade the other way from the four fail-open primitives:
   `singleton_lock(dsn, name)` (one runner per named loop, via a Postgres `pg_try_advisory_lock`
   — a TRY, so the loser stands down at once) and `Heartbeat` (a liveness file under
   `$COGNO_WORKER_STATE_DIR`, for a status probe). `lock_key`'s id is deterministic and
-  namespaced; pass `namespace=` to keep a deployment's ids stable across a rename. The loop body
-  and the supervisor that ties the lock to the heartbeat are yours to write.
+  namespaced; pass `namespace=` to keep a deployment's ids stable across a rename.
+  The loop body is yours; `cogno_sync.workers.runner` ties the lock to the heartbeat. What a host brings
+  to it:
+  - **The package** whose modules declare `WORKER`, and the names in it that are not workers.
+  - **`lock_namespace`**, part of the lock's id. Two processes with different ones do not see each other:
+    never change it between two versions that may run at the same time.
+  - **`dsn_env`**, the NAME of the variable with the connection string, and `configure_logging`.
+  - **The service unit.** Restart on 1, 3 and 4. Exit 3 is a second copy, and also a database that did not
+    answer at start-up: a unit that never restarts on 3 leaves the loop stopped after an outage. The
+    unit's stop timeout is longer than `stop_grace_s`.
+  - **A loop that looks at `ctx.stop` between passes.** It has `stop_grace_s` seconds to finish the pass it
+    is in, and is then cancelled. When the lock is lost it is cancelled at once.
+  - **What a loop that ended means.** `TaskSpawner` does not start it again. `event=worker_died` and
+    `on_exit` say it, also when it ended as cancelled and `shutdown()` had not asked for it: alert on
+    the line, and restart the process. A worker in a process of its own exits 1, and the unit does that.
+  - **`beat_s`** is also the time a check of the lock may take, and so how long two copies could overlap.
 
 ## 6. The sliding window
 
@@ -187,7 +201,84 @@ while they finish. What a host brings to them:
 Where there is no `/proc` (not Linux), a request is matched by PID alone, and a PID that was used
 again is not detected.
 
-## 9. What stays out of the library
+## 9. Reminders and repeating tasks
+
+`cogno_sync.jobs` decides what is due, sends it once per claim and records how it ended. What a host
+brings to it:
+
+- **A durable `ReminderStore`.** `due` claims in the statement that reads (`FOR UPDATE SKIP LOCKED`), and
+  `lease_s` says for how long; the worker refuses a store without it. Every settle (`mark_sent`,
+  `mark_abandoned`, `mark_rehearsed`, `bump_attempt`, `note_doubt`) compares `due_at`, so a row that was
+  moved while it was being sent keeps its new hour.
+- **An `add` that never changes the tenant of a row.** An id that exists and belongs to another tenant is
+  an ERROR (`OwnedByAnotherTenant`), and nothing is written:
+  `ON CONFLICT (reminder_id) DO UPDATE SET … WHERE reminders.tenant_id = EXCLUDED.tenant_id`. When no row
+  comes back, raise. An upsert that writes `tenant_id = EXCLUDED.tenant_id` hands one company's row to
+  another.
+- **An `add` that knows the next occurrence.** A row that ended is not revived, and `add` logs that it
+  ignored the call, with one exception (`is_next_occurrence`): a later hour of the same repeating task
+  starts its row afresh, pending, with no attempts, no error and no doubt.
+- **The clock, and one form for an hour.** `due_at` is a wall-clock hour with NO time zone. `add` raises
+  for one that has a zone, and for `None`: a single such row would break the pass of every tenant. Your
+  store asks `wall_hour(due_at)` before it writes, and `clock.to_wall(instant)` turns an instant into one.
+  `WallClock(name)` is the zone, and an unknown one raises; `fallback=` keeps running in another, with a
+  warning, and then every hour is wrong by the difference.
+- **A sender.** `send_outcome` answers with a class of error, never its text. `permanent=True` gives up at
+  once; `self_settled=True` says the sender wrote the end of the row itself. `RoutingReminderSender` sends
+  on the channel your directory records for the person, and sends nothing when no channel is known.
+- **Where a delivery is counted**: `on_sent`, after the row is settled. When it raises, or passes
+  `hook_timeout_s`, it is logged and the message is not sent again. Check at start-up that your meter
+  exists.
+- **`digest=`**, when the log should tell recipients apart. Without it no line does.
+
+### The options that make it safe, in the order to turn them on
+
+A new host starts with all of them. A host that already has a table and a loop may arrive in steps, and
+this is the order: the first two change nothing in the store.
+
+| | Set | Start with | Without it |
+| --- | --- | --- | --- |
+| 1 | `stop_grace_s`, `settle_grace_s`, `unsettled_memory` | 5, 2, 1000 | a restart in the middle of a send, or a store that fails right after one, sends the message again |
+| 2 | `max_send_s` | 200 | one send that hangs holds the queue of every tenant |
+| 3 | the claim: `due` claims what it returns, and the store says `lease_s` | 300 | two processes send every row (`unclaimed_store=True` is what accepts that; take it out here) |
+| 4 | `mark_rehearsed`, last | a status of its own | a rehearsal reads as a delivery (`rehearsal_as_delivered=True`; take it out here). Whatever reads the table must know the new status first |
+
+- **`max_send_s` is longer than your channel's own timeout and shorter than `lease_s`.** A send starts only
+  when that much of the claim is left: with 200 and 300, during the first 100 seconds of a pass. The rest
+  of the batch waits for the next claim (`event=reminder_claim_expired`), so bound how many rows `due`
+  returns.
+- **Whatever stops the loop waits longer than `stop_grace_s + settle_grace_s`**: the `shutdown_timeout_s` of
+  a `TaskSpawner`, the stop timeout of the service unit.
+- **A store call has no limit here.** Give your database driver one.
+
+### The five ways a message may still arrive twice
+
+Delivery is at least once. None goes out early, and each one is delivered or given up on with a line that
+says so (`event=reminder_abandoned`). One may be repeated when
+
+1. **the process dies** (`kill -9`, power) between the send and the settle;
+2. **the answer is lost**: the channel delivered, and the sender failed or was cut at `max_send_s`;
+3. **a stop cuts the send**: it took longer than `stop_grace_s`, and the message arrived anyway;
+4. **the settle fails and another process claims the row**, or this one after a restart. The worker that
+   sent it remembers that it did, and only marks it; nobody else knows (`event=reminder_unsettled`);
+5. **the settle is late**: `mark_sent` lands after the claim has ended, and another worker already has the
+   row. One that is late by a whole period of a repeating task arms, from `on_sent`, an occurrence that was
+   already sent.
+
+If a second message would do harm, give your channel an idempotency key made of `reminder_id` and `due_at`.
+
+### A repeating task
+
+- **The rule**: `next_occurrence` is strictly after the instant you give, on the same wall clock, and
+  `draw_due` draws a minute inside a window you allowed with `max_jitter_min`.
+- **Arming**: when an occurrence ends, `add` the next one, with the same id (`task_reminder_id`),
+  `kind=KIND_SCHEDULED_TASK` and a later hour. `on_sent` and the sender's `on_abandoned_row` are the two
+  places. Build it as a new `Reminder`: over a row that could not be settled, a copy keeps its attempts.
+- **A look at start-up, and from time to time.** A process that stops between the end of one occurrence and
+  the next `add` ends the series, and so does a hook that fails; a rehearsal calls no hook at all. Arm
+  every active task that has no pending row. Doing it twice is harmless.
+
+## 10. What stays out of the library
 
 Rates, ceilings, route prefixes, key formats, the message shown to a refused caller, and any
 escalation (a retry, a queue, a human). The primitives answer *may this proceed* and *has this

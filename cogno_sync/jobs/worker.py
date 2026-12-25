@@ -10,7 +10,8 @@ so delivery is at least once:
 4. **The settle fails, and somebody else claims the row**: another process, or this one after a restart.
    Only the worker that sent it remembers that it did (``event=reminder_unsettled``).
 5. **The settle is late.** ``mark_sent`` lands after the claim has ended, and another worker has already
-   been handed the row.
+   been handed the row. One that is late by a whole period of a repeating task arms, from ``on_sent``, an
+   occurrence that was already sent.
 
 Every other way is closed here, and each has a test:
 

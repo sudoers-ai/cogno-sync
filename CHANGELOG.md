@@ -70,6 +70,35 @@
   to refuse; on any other error the caller says what an uncounted delivery is worth. An admitted
   instant ahead of the one being decided counts, so two workers admit the limit and not one more.
   Entries expire by their own horizon.
+- `jobs` — reminders and repeating tasks. `jobs.reminders` has the row, its states, the wall clock its
+  hours are written in, the `ReminderStore` port and `InMemoryReminderStore`; `jobs.worker` the pass
+  that claims what is due, sends it and settles it; `jobs.senders` the sender port and three senders
+  over parts you inject (e-mail, one channel, the channel each person is on), plus one that only
+  rehearses; `jobs.recurring` the closed rule of a repeating task (`daily 08:00`, `weekly mon,wed 08:00`,
+  `monthly 31 08:00`), its next occurrence and the record of the task. Delivery is at least once:
+  `due` claims with a lease, a store that does not say so is refused, each send is bounded, a restart
+  lets the message in course finish, and one that left and could not be settled is not sent again by
+  the same worker. A row belongs to one tenant: the tenant is required wherever a row is named, and a
+  channel that answers for another tenant is refused. A rehearsal is a state of its own, never a
+  delivery. Each protection has one named option that removes it. A sender or a hook that raises, hangs
+  or cancels itself, and a store that fails, fail their own call and never the loop: the hooks have
+  `hook_timeout_s`, and at a stop what was sent has `settle_grace_s` of its own to be settled. A task goes
+  on by adding its next occurrence from `on_sent` or `on_abandoned_row`; any other `add` over a row that
+  ended is ignored and said (`event=reminder_add_ignored`). `due_at` has one form, a naive hour, and `add`
+  raises for any other. The five ways a message may still arrive twice, and the options of a safe
+  deployment in the order to turn them on, are in section 9 of `docs/HOST_INTEGRATION.md`. **This widens
+  what the library owns**: it now also decides when a message to a person is due, and how its sending
+  ended.
+- `LOGGING.md` is compared with the code by a test, in both directions.
+- `workers.runner` — what runs the loops. `TaskSpawner` starts them inside an application, says when one
+  ends on its own (it raised, returned, or was cancelled by nobody here), does not start it again, and
+  stops them in reverse order with a bound; `WorkerRegistry` finds the workers a package declares, and
+  imports a module only after its name is found in the package; `run_worker` runs one of them as a
+  process of its own, under the singleton lock and with a heartbeat; `main` is the command line (`<name>`,
+  `--list`, `--status`). A process that cannot prove it is the only one does not run (exit 3), and one
+  that can no longer prove it stops (exit 4). `report_orphaned_loops` names the loops that would run in
+  no process. The package to scan, the logging configuration, the lock namespace and the name of the
+  variable with the connection string are parameters.
 
 ## 0.2.0 — 2026-12-10
 

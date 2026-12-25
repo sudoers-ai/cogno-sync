@@ -16,7 +16,8 @@ N seconds, see :mod:`cogno_sync.cron`.
 
 One :class:`ScheduledTask` is the authoritative record. What fires is ONE reminder row per task, its next
 occurrence (:func:`task_reminder_id`), which is moved forward each time: ``add`` the next one, with
-``kind=KIND_SCHEDULED_TASK`` and a later hour, when this one ends. A worker calls ``on_sent`` after a
+``kind=KIND_SCHEDULED_TASK`` and a later hour, when this one ends. Build it as a new row: a copy keeps
+the attempts of the last one when that one could not be settled. A worker calls ``on_sent`` after a
 delivery and the sender's ``on_abandoned_row`` after a give-up, and both are the place for it. Neither
 runs for a rehearsal, nor for a process that stops right there, and one that fails is not called again:
 when you start, and from time to time, arm every active task that has no pending row.
