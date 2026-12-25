@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import random
 import sqlite3
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import virtual_time
 from cogno_sync.jobs import _calls
 from cogno_sync.jobs import reminders as rem
 from cogno_sync.jobs.reminders import InMemoryReminderStore, Reminder, UnguardedReminderStore
@@ -380,7 +382,7 @@ async def test_without_time_to_finish_it_is_cut_and_stays_queued(grace):
     store, sender = await _cancel_in_the_middle(stop_grace_s=grace)
     for _ in range(5):
         await asyncio.sleep(0)
-    assert _calls._LEFT == set(), "the send itself was cut, and does not go on behind the stop"
+    assert not _calls._LEFT, "the send itself was cut, and does not go on behind the stop"
     await asyncio.sleep(0.08)
     assert sender.sent == ["a"] and (await status(store, "a"))[0] == "pending"
 
@@ -635,6 +637,52 @@ async def test_a_hook_that_hangs_costs_its_own_reminder_and_not_the_queue(hook, 
     assert [r.getMessage() for r in caplog.records if "_failed" in r.getMessage()] == [line]
 
 
+def test_what_ignores_its_cut_is_counted_said_and_bounded(caplog):
+    """The property over 40 seeded days: a hook has at most 8 calls running behind the worker, each one was
+    announced with the count, and no reminder waits for them."""
+    refused = 0
+    for seed in range(40):
+        r = random.Random(seed)
+        n, deaf = r.randint(1, 40), r.choice([0.2, 0.6, 1.0])
+        caplog.clear()
+
+        async def day():
+            running, most, kept = Counter(), Counter(), Counter()
+
+            def hears(name):
+                async def call(*args):
+                    if r.random() > deaf:
+                        return True
+                    running[name] += 1
+                    most[name] = max(most[name], running[name])
+                    until = asyncio.get_running_loop().time() + r.uniform(5, 4000)
+                    kept[name] += 1
+                    while asyncio.get_running_loop().time() < until:
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await asyncio.sleep(5)
+                    running[name] -= 1
+                return call
+            store = await filled(*[row(f"r{i}", tenant=f"t{i % 5}") for i in range(n)])
+            sender = Sender(*[SendOutcome(True) if r.random() < 0.5 else
+                              SendOutcome(False, "transport", permanent=True) for _ in range(n)])
+            sender.on_abandoned_row = hears("row")
+            w = worker(store, sender, on_sent=hears("sent"), on_abandoned=hears("tenant"), hook_timeout_s=1,
+                       clock=asyncio.get_running_loop().time)
+            for _ in range(20):
+                await w.tick()
+                await asyncio.sleep(130)
+            assert len(sender.sent) == n and all(x.sent for x in store._by_id.values()), seed
+            assert max(most.values(), default=0) <= _calls.MAX_LEFT == 8, (seed, most)
+            await asyncio.sleep(5000)
+            assert not _calls._LEFT, "and each is let go when it ends"
+            return sum(kept.values())
+        kept = virtual_time.run(day())
+        said = [m.getMessage() for m in caplog.records if "event=reminder_call_left_behind" in m.getMessage()]
+        assert len(said) == kept and (not said or "same=1 all=1 " in said[0]), seed
+        refused += caplog.text.count("error=TooManyLeft")
+    assert refused > 50, "the bound was reached"
+
+
 async def test_a_row_that_is_terminal_repeated_or_nobodys_is_not_sent(caplog):
     class Repeats(InMemoryReminderStore):
         async def due(self, now):
@@ -855,7 +903,7 @@ async def test_a_pass_never_ends_as_cancelled_when_nobody_cancelled_it():
     assert told == [("acme", {"transport": 1})]
 
 
-async def test_a_sender_that_ignores_its_cut_is_left_behind_and_does_not_hold_the_queue(monkeypatch):
+async def test_a_sender_that_ignores_its_cut_is_left_behind_and_does_not_hold_the_queue(monkeypatch, caplog):
     monkeypatch.setattr(_calls, "CUT_S", 0.02)
     clock = asyncio.get_running_loop().time
     until = clock() + 1.0
@@ -867,10 +915,11 @@ async def test_a_sender_that_ignores_its_cut_is_left_behind_and_does_not_hold_th
     store, sender = await filled(row("a"), row("b")), Sender(deaf, SendOutcome(True))
     assert await worker(store, sender, max_send_s=0.02).tick() == 1
     assert clock() < until and len(_calls._LEFT) == 1, "the queue did not wait for it"
+    assert "event=reminder_call_left_behind same=1 all=1" in caplog.text
     assert await status(store, "a") == ("pending", "", 1)
     until = 0.0
     await asyncio.sleep(0.1)
-    assert _calls._LEFT == set(), "and it is let go when it ends"
+    assert not _calls._LEFT, "and it is let go when it ends"
 
 
 async def test_a_send_that_answers_while_it_is_being_cut_has_answered():

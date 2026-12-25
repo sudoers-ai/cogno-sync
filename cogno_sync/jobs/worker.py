@@ -39,7 +39,7 @@ from datetime import datetime
 from typing import Any, Awaitable, Callable, Collection, Coroutine, Mapping, Optional
 
 from cogno_sync._numbers import count, seconds
-from cogno_sync.jobs._calls import apart, ended, followed, leave
+from cogno_sync.jobs._calls import apart, ended, followed, hook, leave
 from cogno_sync.jobs.reminders import ERROR_OTHER, Reminder, error_class
 from cogno_sync.jobs.senders import Digest, SendOutcome, classify_send_exception, shown
 
@@ -69,7 +69,9 @@ class ReminderWorker:
     * ``on_abandoned(tenant_id, {error: how many})``, once per tenant and pass. Counts and classes only.
 
     Those two, and the sender's ``on_abandoned_row``, have ``hook_timeout_s`` seconds each. One that
-    raises, or is cut, is logged and is not called again for that row; the rows behind it go on. What has
+    raises, or is cut, is logged and is not called again for that row; the rows behind it go on. One that
+    ignores its cut goes on running behind the worker, which says how many there are
+    (``event=reminder_call_left_behind``) and, from the eighth on, does not call it until one ends. What has
     NO limit here is the store, so give your driver one, and the plain functions (``now_fn``,
     ``rehearsal_tenants``, ``on_tick``), which must not block.
 
@@ -285,7 +287,7 @@ class ReminderWorker:
         counted = False
         if self._on_sent is not None:
             try:
-                counted = bool(await apart(self._hook_s, self._on_sent, r))
+                counted = bool(await hook(self._hook_s, self._on_sent, r))
             except Exception as exc:  # noqa: BLE001 — a meter is never why a person is told twice
                 log.warning("event=reminder_on_sent_failed id=%s error=%s", r.reminder_id,
                             type(exc).__name__)
@@ -318,7 +320,7 @@ class ReminderWorker:
         notify = getattr(self._sender, "on_abandoned_row", None)
         if notify is not None:
             try:
-                await apart(self._hook_s, notify, r, out.reason)
+                await hook(self._hook_s, notify, r, out.reason)
             except Exception as exc:  # noqa: BLE001 — a notice is said once, and is never retried
                 log.warning("event=reminder_abandon_notice_row_failed id=%s error=%s", r.reminder_id,
                             type(exc).__name__)
@@ -328,7 +330,7 @@ class ReminderWorker:
             return
         for tenant_id in sorted(abandoned):
             try:
-                await apart(self._hook_s, self._on_abandoned, tenant_id, dict(abandoned[tenant_id]))
+                await hook(self._hook_s, self._on_abandoned, tenant_id, dict(abandoned[tenant_id]))
             except Exception as exc:  # noqa: BLE001 — nor may it cost the tenants after it
                 log.warning("event=reminder_abandon_notice_failed tenant=%s error=%s", tenant_id,
                             type(exc).__name__)
