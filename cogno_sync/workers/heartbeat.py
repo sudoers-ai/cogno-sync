@@ -16,6 +16,11 @@ The file lives in ``$COGNO_WORKER_STATE_DIR`` (default: the system temp director
 **best-effort**: a worker whose heartbeat cannot be written keeps working and says so once. A
 liveness probe that can take the process down is worse than no probe.
 
+**A beat proves the process, and a pass can hang inside a process that is well**: a database that accepts
+the connection and never answers. Whoever runs the pass puts it under :func:`watched`, with the time it
+should never take. A pass over that time is logged, again and again, and until it ends no beat of this
+process claims health: ``last_beat`` stays at the last good one and ``note`` is ``stuck``.
+
 A literal temp path is CWE-377 (bandit B108): the filename is predictable
 (``cogno-worker-<name>.json``, and the ``.<pid>.tmp`` it is renamed from), so on a shared box
 another local user could pre-create either path as a symlink and the beat would follow it. The
@@ -25,12 +30,16 @@ or an exported ``TMPDIR`` writes into that private directory instead of the worl
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import logging
 import os
 import tempfile
 import time
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Iterator, Optional
+
+from cogno_sync._numbers import seconds
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +51,38 @@ DEFAULT_STATE_DIR = tempfile.gettempdir()
 #: A beat older than this many seconds means the worker is gone or wedged. Three missed beats at
 #: a 30 s cadence: long enough that one slow pass is not an alarm.
 STALE_AFTER_S = 90.0
+
+#: The ``note`` of a beat written while a pass of this process is over its time.
+NOTE_STUCK = "stuck"
+#: The passes of this process that are over their time now.
+_STUCK: "set[object]" = set()
+
+
+@contextlib.contextmanager
+def watched(name: str, limit_s: float) -> "Iterator[None]":
+    """Put ONE pass of a loop under a time it should never take: ``with watched("sweep", 600): await …``,
+    in a running event loop.
+
+    Every ``limit_s`` seconds that it goes on, ``event=worker_pass_stuck`` is logged at ERROR with how many
+    times it has been said, and every :class:`Heartbeat` of this process stops claiming health until the
+    pass ends. The pass is not cut: what it waits for may already have been done."""
+    limit = seconds(limit_s, "limit_s")
+    loop, me, times = asyncio.get_running_loop(), object(), 0
+    timer: "Optional[asyncio.TimerHandle]" = None
+
+    def late() -> None:
+        nonlocal times, timer
+        times += 1
+        _STUCK.add(me)
+        timer = loop.call_later(limit, late)
+        log.error("event=worker_pass_stuck name=%s times=%d waited_s=%.0f — this pass has not ended, and "
+                  "nothing behind it runs", name, times, times * limit)
+    timer = loop.call_later(limit, late)
+    try:
+        yield
+    finally:
+        timer.cancel()
+        _STUCK.discard(me)
 
 
 def state_dir() -> str:
@@ -63,15 +104,20 @@ class Heartbeat:
     def __init__(self, name: str, *, now: "Optional[Any]" = None) -> None:
         self.name = name
         self._now = now or time.time
-        self._started = self._now()
+        self._started = self._well = self._now()
         self._warned = False
 
     def write(self, *, passes: int = 0, note: str = "alive") -> "Optional[str]":
-        """Rewrite the file and log the same numbers. Returns the path, or ``None`` on failure."""
+        """Rewrite the file and log the same numbers. Returns the path, or ``None`` on failure. While a
+        pass is stuck (:func:`watched`) it says so, and ``last_beat`` does not move."""
         now = self._now()
+        if _STUCK:
+            note = NOTE_STUCK
+        else:
+            self._well = now
         payload = {
             "worker": self.name, "pid": os.getpid(),
-            "started_at": round(self._started, 3), "last_beat": round(now, 3),
+            "started_at": round(self._started, 3), "last_beat": round(self._well, 3),
             "uptime_s": round(now - self._started, 3), "passes": passes, "note": note,
         }
         path = heartbeat_path(self.name)
@@ -113,8 +159,8 @@ def read_heartbeat(name: str) -> "Optional[dict]":
 
 def is_stale(beat: "Optional[dict]", *, now: "Optional[float]" = None,
              stale_after_s: float = STALE_AFTER_S) -> bool:
-    """A missing beat is stale; so is one older than ``stale_after_s``."""
-    if not beat:
+    """A missing beat is stale; so is one older than ``stale_after_s``, and one of a pass that is stuck."""
+    if not beat or beat.get("note") == NOTE_STUCK:
         return True
     try:
         last = float(beat.get("last_beat", 0.0))
@@ -133,11 +179,12 @@ def format_status(names: "Iterable[str]", *, now: "Optional[float]" = None) -> s
             lines.append(f"{name:20s} -        -            not running (no heartbeat file)")
             continue
         age = when - float(beat.get("last_beat", 0.0) or 0.0)
-        verdict = "STALE" if is_stale(beat, now=when) else "ok"
+        verdict = ("STUCK" if beat.get("note") == NOTE_STUCK
+                   else "STALE" if is_stale(beat, now=when) else "ok")
         lines.append(f"{name:20s} pid={beat.get('pid', '?'):<8} passes={beat.get('passes', 0):<6} "
                      f"last_beat={age:.0f}s ago  {verdict}")
     return "\n".join(lines) or "(no workers)"
 
 
-__all__ = ["DEFAULT_STATE_DIR", "Heartbeat", "STALE_AFTER_S", "STATE_DIR_ENV", "format_status",
-           "heartbeat_path", "is_stale", "read_heartbeat", "state_dir"]
+__all__ = ["DEFAULT_STATE_DIR", "Heartbeat", "NOTE_STUCK", "STALE_AFTER_S", "STATE_DIR_ENV",
+           "format_status", "heartbeat_path", "is_stale", "read_heartbeat", "state_dir", "watched"]

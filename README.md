@@ -6,7 +6,7 @@
 
 ## What this library owns
 
-Two things, and the second is newer than the first:
+Three things, the first of them the oldest:
 
 1. **Coordination between processes**: the four ports in the table below, a lock that fails
    closed, a sliding window, and the skeleton of a background worker.
@@ -14,6 +14,8 @@ Two things, and the second is newer than the first:
    (`cogno_sync.cron`); how many turns the process is running right now
    (`cogno_sync.inflight`), which is what a graceful stop waits on; and the drain mode in which it
    refuses new ones meanwhile (`cogno_sync.drain`).
+3. **What is due to a person**: reminders and repeating tasks, from the hour they are written for to
+   how their sending ended (`cogno_sync.jobs`).
 
 The second part is what a supervisor reads before it stops a process, so its limit matters: the
 library counts and refuses, and it never waits, signals or kills. The deadline is the supervisor's.
@@ -232,7 +234,51 @@ async with singleton_lock(dsn, "retention") as lock:
 queued), session-scoped (released when the connection dies, including `kill -9`). `lock_key`'s
 id is a deterministic signed 64-bit integer, frozen by golden vectors so a restart recomputes the
 same id. `Heartbeat` writes a liveness file (under `$COGNO_WORKER_STATE_DIR`) for a status probe.
-The loop body and its supervisor are yours to write; this is only the lock and the beat.
+The loop body is yours. `cogno_sync.workers.runner` is the supervisor: it takes the lock, beats, checks
+the lock on every beat and stops the loop.
+
+A worker is a module of your package that declares `WORKER`:
+
+```python
+# app/workers/sweep.py
+import asyncio
+import contextlib
+
+from cogno_sync.workers.heartbeat import watched
+from cogno_sync.workers.runner import WorkerSpec
+
+
+async def run(ctx):
+    while not ctx.stop.is_set():
+        with watched("sweep", 600):         # a pass that takes longer is said, and the heartbeat is not "ok"
+            ...                             # one pass, with a pool made from ctx.dsn
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(ctx.stop.wait(), timeout=60)     # the rest, cut short by a stop
+
+
+WORKER = WorkerSpec(name="sweep", description="deletes what expired", run=run)
+```
+
+```python
+# app/workers/__main__.py       ->  python -m app.workers sweep | --list | --status
+import sys
+
+from cogno_sync.workers.runner import WorkerRegistry, main
+
+sys.exit(main(WorkerRegistry("app.workers"), dsn_env="APP_PG_DSN", lock_namespace="app.workers:"))
+```
+
+| Exit | Means |
+| --- | --- |
+| 0 | told to stop, and stopped |
+| 1 | the loop ended and nobody had asked it to: it raised, was cancelled, or just returned |
+| 2 | no such worker |
+| 3 | it cannot prove it is the only one: another copy holds the lock, or the database did not answer |
+| 4 | it could prove it, and can no longer |
+
+A `singleton=False` worker takes no lock: only for a loop whose own store claims its rows. To run the
+same loops inside an application instead, `TaskSpawner(enabled=…, shutdown_timeout_s=…)` starts, watches
+and stops them, and `report_orphaned_loops` warns when the application runs none and no worker declares one.
 
 ## Scheduled jobs
 
@@ -264,6 +310,61 @@ while running:
   zone yourself.
 - **The durable store is yours**, behind the `CronStore` port. It must acquire atomically, and its
   claims must expire: nothing here recovers a job whose process died while running it.
+
+## Reminders and repeating tasks
+
+`cogno_sync.jobs` sends each reminder when it is due, on a store and a sender you bring:
+
+```python
+import asyncio
+from datetime import timedelta
+
+from cogno_sync.jobs.recurring import next_occurrence, parse_rule
+from cogno_sync.jobs.reminders import InMemoryReminderStore, Reminder, WallClock
+from cogno_sync.jobs.worker import ReminderWorker
+
+clock = WallClock("America/New_York")       # the clock every hour below is written in
+
+
+class PrintSender:
+    async def send(self, reminder):
+        print(f"to {reminder.recipient}: {reminder.summary}")
+        return True
+
+
+async def main():
+    store = InMemoryReminderStore()         # yours, in production: it must survive a restart
+    await store.add(Reminder(reminder_id="acme:r1", tenant_id="acme", recipient="ana",
+                             due_at=clock.now() - timedelta(minutes=1), summary="The kettle is on."))
+    worker = ReminderWorker(store, PrintSender(), now_fn=clock.now, max_attempts=5, max_send_s=20)
+    print(await worker.tick(), "sent;", await worker.tick(), "left")     # or: worker.run(interval_s=30)
+
+    rule, why = parse_rule("weekly mon,thu 08:00")
+    print(rule.canonical(), "->", next_occurrence(rule, clock.now()))
+
+
+asyncio.run(main())
+```
+
+- **At least once.** The message leaves, then the row is settled. `due` claims what it returns for a
+  lease, so two workers do not send the same row; a send is bounded by `max_send_s`, and none
+  starts that the claim could not outlast. A message may still arrive twice, in the six ways that
+  section 9 of `docs/HOST_INTEGRATION.md` lists.
+- **What was cancelled does not go out.** Each row is read again right before its send. One that was
+  cancelled, moved or changed since it was claimed is not sent as it was. Once the send has begun it is too
+  late, and the guide says what happens then.
+- **One bad row stops nobody else.** A sender that raises, hangs or cancels itself has failed that
+  reminder, a hook has `hook_timeout_s` seconds, and only a cancellation of the loop ends the loop.
+- **An hour has one form**: a `datetime` with no time zone, on the declared clock. `add` raises for any
+  other; `clock.to_wall(instant)` makes one.
+- **A task goes on by itself** when the worker is given `tasks=`: you `add` the first occurrence, and it
+  writes each next one, unless the task was cancelled meanwhile.
+- **One tenant per row.** `get` and `cancel` ask for the tenant, `add` refuses an id that belongs to
+  another, and a channel registered for another tenant is never used.
+- **Rehearsal.** `rehearsal_tenants=` names the tenants nothing leaves for. Their rows end as
+  `rehearsed`, not as `delivered`.
+- **A rule is a closed form**, never a cron line: `daily`, `weekly` or `monthly`, and a time. What is
+  outside it is refused with a code. The 31st is the last day of a shorter month.
 
 ## What this process is running right now
 
