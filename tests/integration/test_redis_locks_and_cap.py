@@ -128,10 +128,15 @@ async def test_a_user_that_may_not_run_the_script_measures_nothing_and_leaves_no
     try:
         await admin.execute_command("ACL", "SETUSER", user, "on", f">{password}", "~*", "+@all",
                                     f"-{command}")
-    except (NoPermissionError, ResponseError):
+    except Exception as exc:
         # Before the ``try`` below, whose ``finally`` deletes the user: a server that cannot create one
         # refuses to delete it too, and that error would take the place of the skip.
         await admin.aclose()
+        # Only these two say that the server is not one for this case. Any other refusal is of the rules
+        # above, and it fails: "Error in ACL SETUSER modifier '…': Unknown command or category name in ACL".
+        if not isinstance(exc, NoPermissionError) and not (
+                isinstance(exc, ResponseError) and str(exc).startswith("unknown command")):
+            raise
         pytest.skip("this server does not let the test create a user (ACL SETUSER)")
     at = admin.connection_pool.connection_kwargs
     limited = Redis(host=at["host"], port=at["port"], db=at.get("db", 0),

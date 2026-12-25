@@ -10,7 +10,8 @@ from pathlib import Path
 import pytest
 
 pytest.importorskip("redis", reason="the [redis] extra")
-from redis.exceptions import NoPermissionError, ResponseError  # noqa: E402 — after the guard above
+from redis.exceptions import (  # noqa: E402 — after the guard above
+    AuthenticationError, ConnectionError as RedisConnectionError, NoPermissionError, ResponseError)
 
 INTEGRATION = Path(__file__).parents[1] / "integration"
 SECRET = "mq4-hollin-77"
@@ -103,6 +104,7 @@ async def _run_the_limited_user_case(server, monkeypatch, caplog):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("refusal", [
     ResponseError("unknown command 'ACL'"),                       # a server older than Redis 6
+    ResponseError("unknown command `ACL`, with args beginning with: `SETUSER`, "),
     NoPermissionError("this user has no permissions to run the 'acl|setuser' command"),
 ])
 async def test_a_server_that_creates_no_user_skips_the_case(refusal, monkeypatch, caplog):
@@ -112,6 +114,24 @@ async def test_a_server_that_creates_no_user_skips_the_case(refusal, monkeypatch
     assert str(skipped.value) == "this server does not let the test create a user (ACL SETUSER)"
     assert server.asked == [("ACL", "SETUSER")], "there is no user to delete"
     assert server.closed == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", [
+    ResponseError("Error in ACL SETUSER modifier '-evall': Unknown command or category name in ACL"),
+    ResponseError("Error in ACL SETUSER modifier '~~': Syntax error"),
+    ResponseError("unknown subcommand 'SETUSR'. Try ACL HELP."),
+    AuthenticationError("Authentication required."),
+    RedisConnectionError("Connection closed by server."),
+    TimeoutError("slow"),
+], ids=["unknown-rule", "rule-syntax", "subcommand", "authentication", "connection", "timeout"])
+async def test_any_other_refusal_fails_the_case_and_does_not_skip_it(refusal, monkeypatch, caplog):
+    """A mistake in the case's own rules would skip it on every server, and nobody would know."""
+    server = _Server(refusal)
+    with pytest.raises((type(refusal), pytest.skip.Exception)) as failed:
+        await _run_the_limited_user_case(server, monkeypatch, caplog)
+    assert failed.value is refusal
+    assert server.asked == [("ACL", "SETUSER")] and server.closed == 1
 
 
 @pytest.mark.asyncio
