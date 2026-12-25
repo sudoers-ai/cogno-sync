@@ -13,7 +13,9 @@ This library follows the Cogno house rule: **libraries emit, the host configures
   `event=worker_lock_unavailable` (`workers.singleton`): the advisory-lock database cannot be
   reached and the worker stands DOWN rather than risk a second runner. In `cogno_sync.jobs`:
   `event=reminder_tick_failed` (a whole pass broke), `event=reminder_refused` and
-  `event=reminder_channel_refused` (a row or a channel that must not be used was handed over).
+  `event=reminder_channel_refused` (a row or a channel that must not be used was handed over). In
+  `cogno_sync.workers.runner`: `event=worker_died`, `event=worker_failed` and
+  `event=worker_lock_lost`, a loop that is not running any more.
 - **WARNING** — the fail-open paths, and they are the ones worth alerting on: the guard you
   configured is not running right now. Anything genuinely fatal elsewhere propagates as an
   exception instead of being logged.
@@ -48,6 +50,10 @@ route that answers `503` is yours, and so is its line.
 text of a reminder, nor its recipient**: `to_sha=` is what the `digest` you pass makes of the
 recipient, and `-` without one. An exception is logged by its class, never by its message, which
 often holds an address or a token. `cogno_sync.jobs.recurring` logs nothing.
+
+`cogno_sync.workers.runner` logs the life of a loop, and an exception only by its class. A worker
+that loses its lock is ERROR here (`worker_lock_lost`) as well as WARNING in `workers.singleton`
+(`worker_lock_probe_failed`), which is only the check that failed.
 
 `cogno_sync.inflight` logs nothing: it is a number to read, in your health payload.
 
@@ -84,6 +90,15 @@ every log call and every `raise` of the package.
 | | `event=worker_lock_probe_failed` | the lock connection stopped answering — the lock is treated as lost and the worker stops |
 | `cogno_sync.workers.heartbeat` | `event=worker_heartbeat` | one liveness beat (INFO) — the worker is alive; carries its pass count and uptime |
 | | `event=worker_heartbeat_unwritable` | the heartbeat file could not be written — the loop keeps running; a status probe will report this worker as missing. Carries the `path`, the error's class and its `errno` |
+| `cogno_sync.workers.runner` | `event=worker_started` / `event=worker_stopped` | INFO — a worker process took its lock and runs / has ended |
+| | `event=worker_stand_down` | the process cannot prove it is the only one, and exits 3 without running. Normal for a second copy; for the only one, see `worker_lock_unavailable` |
+| | `event=worker_lock_lost` | ERROR — the lock could not be shown to be held any more; the loop was cancelled, exit 4 |
+| | `event=worker_failed` | ERROR — the loop, or its supervision, raised; exit 1 |
+| | `event=worker_died` | ERROR — a loop inside the application ended on its own (`outcome=raised` or `returned`); it runs nowhere until a restart |
+| | `event=worker_shutdown_timeout` | a loop did not end in `shutdown_timeout_s` and was left behind |
+| | `event=worker_shutdown_error` | a loop ended with an exception, seen at shutdown |
+| | `event=inprocess_workers_orphaned` | the application does not run its loops, and no worker declares these: they run in NO process |
+| | `event=inprocess_workers_orphan_check_failed` | the same check could not read the workers: any of these may run in no process |
 | `cogno_sync.cron` | `event=cron_job_orphaned` | the handler has no code for this `action` — the job did not run and will not be enqueued again |
 | `cogno_sync.jobs.reminders` | `event=reminder_tz_invalid` | the declared time zone is unknown and the `fallback` you named is in use: hours are read in ANOTHER zone until it is fixed |
 | `cogno_sync.jobs.senders` | `event=reminder_no_recipient` | the row has nobody to send to |

@@ -7,8 +7,9 @@ Two small, infra-light primitives for a process that runs a background loop:
 * :mod:`cogno_sync.workers.heartbeat` — the liveness file a process with no HTTP server writes
   on every beat (``Heartbeat``, ``read_heartbeat``, ``is_stale``, ``format_status``).
 
-The loop body, its registry and the supervisor that wires the two together are a host concern,
-not this package's: the skeleton gives you the lock and the heartbeat; the body is yours.
+:mod:`cogno_sync.workers.runner` wires the two together: the declaration of a worker, the registry
+that finds it, the supervisor that runs it and the command line. Import it by its own name. The body
+of the loop is yours.
 """
 
 from __future__ import annotations
