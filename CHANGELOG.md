@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+### Security
+
+- **A log line names an error by its class, never by its text.** `lock_error`, `lock_release_failed`,
+  `ratelimit_error` and `worker_heartbeat_unwritable` carried the text of the exception they caught,
+  which is written by the client library and can hold a connection's credentials. `error=` is now the
+  exception's class name, as it already was in the other lines; `worker_heartbeat_unwritable` adds
+  `errno=`, a number or `None`. `cron_job_orphaned` takes `action=` from the job, not from the exception the handler
+  raised. A test reads every log call and every `raise` of the package from its source. It follows an
+  exception into a helper that logs its argument, and knows a logger by its other names.
+- The real-Redis suite's skip reason prints the scheme, host and port of `COGNO_TEST_REDIS_URL`, and
+  nothing else of it.
+
+### Fixed
+
+- **`RedisDailyCap` writes the count and the key's expiry in one atomic script.** They were two
+  commands, so a connection lost between them left a counter that never expired and never started
+  again. A counter found without an expiry is given one by its next hit. The adapter now calls `eval`
+  on the client, as the lock and the limiter do, and no longer `incr` and `expire`: a test double of
+  the client needs that method.
+  - **The Redis user of a host must be allowed `EVAL` and `PTTL`**, beside the `INCR` and `EXPIRE` it
+    already ran. A user without one of the first two gets `0` and `event=daily_cap_error` on every
+    hit, and no counter is written.
+  - A key that the two commands left without an expiry is repaired by its first hit after the
+    upgrade. A key that nobody hits again (yesterday's, when the day is in the key) stays until you
+    delete it.
+- **`RedisDailyCap` refuses a `ttl_seconds` below 1, or above 2147483647, with a `ValueError`.** A
+  fraction such as `0.5` became `EXPIRE key 0`, which deletes the key: every hit was counted as the
+  first and nothing said so.
+
+### Added
+
 - `cron` — a queue of scheduled jobs and the pass that drains it: `CronJob`, the `CronStore` port,
   `InMemoryCronStore` and `CronWorker`. A recurring job is enqueued again only after a success, and
   `UnknownCronAction` ends a job the handler has no code for as `ORPHANED`, with a warning that

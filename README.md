@@ -100,7 +100,7 @@ except NothingHappenedYet:
 
 # a rolling daily ceiling (the caller owns the key, including the day stamp)
 from cogno_sync import utc_day
-used = await cap.hit(f"demo:{utc_day()}:{client_ip}")
+used = await cap.hit(f"demo:{utc_day()}:{client_ip}")     # starts at 1; 0 = not measured
 if used > DAILY_LIMIT:
     return politely_closed()
 ```
@@ -411,5 +411,6 @@ COGNO_TEST_REDIS_URL=redis://127.0.0.1:6379/0 pytest tests/integration -q
 
 The unit suite drives the Redis adapters against fakes; the integration suite proves the parts
 only a server can show — two clients sharing one bucket, a claim that survives across
-connections, the TTL Redis itself holds, and the release script comparing the owner token
-inside Redis.
+connections, the TTL Redis itself holds, the release script comparing the owner token inside Redis,
+and a daily count that is exact when several clients hit at once. One case needs a read-only replica
+and runs when `COGNO_TEST_REDIS_REPLICA_URL` names one.

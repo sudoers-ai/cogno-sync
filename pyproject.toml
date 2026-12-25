@@ -39,6 +39,9 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23.0",
     "pytest-cov>=5.0",
+    # tests/unit/test_ci_runs_every_test_file.py reads .github/workflows/*.yml. A hard dep and not
+    # an importorskip: a guard that skips itself guards nothing.
+    "pyyaml>=6.0",
     "redis>=5.0",       # the Redis adapters' own tests use fakes; this covers client_from_url
     "starlette>=0.36",  # the ASGI middleware + body-cap tests
     "fastapi>=0.110",   # the capped route class tests

@@ -8,10 +8,15 @@ in each adapter, so a process held one pool per adapter instead of one per proce
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 from cogno_sync import (
     InMemoryDailyCap,
+    InMemoryIdempotencyStore,
+    InMemoryTokenBucketLimiter,
+    InProcessLockProvider,
     RedisDailyCap,
     RedisIdempotencyStore,
     RedisLockProvider,
@@ -74,9 +79,21 @@ def test_every_adapter_takes_the_SAME_two_arguments():
             cls(**kw)                                           # type: ignore[operator]
 
 
-def test_the_in_process_defaults_need_no_client_at_all():
-    """Zero-infra is the default everywhere: a deployment adds Redis when it adds a worker."""
-    assert InMemoryDailyCap() is not None
+@pytest.mark.asyncio
+async def test_the_in_process_defaults_need_no_client_at_all(monkeypatch):
+    """Zero-infra is the default everywhere: a deployment adds Redis when it adds a worker. Each
+    default DOES its work here, with nothing to build a client from."""
+    monkeypatch.setitem(sys.modules, "redis", None)
+    monkeypatch.setitem(sys.modules, "redis.asyncio", None)
+
+    cap = InMemoryDailyCap()
+    assert [await cap.hit("ip"), await cap.hit("ip"), await cap.hit("other")] == [1, 2, 1]
+    limiter = InMemoryTokenBucketLimiter(rate_per_sec=0.001, burst=1)
+    assert [(await limiter.check("ip")).allowed for _ in range(2)] == [True, False]
+    claims = InMemoryIdempotencyStore()
+    assert [await claims.seen_before("d1"), await claims.seen_before("d1")] == [False, True]
+    async with InProcessLockProvider().lock("k"):
+        pass
 
 
 def test_an_adapter_given_a_url_builds_its_client_ONCE_and_lazily():

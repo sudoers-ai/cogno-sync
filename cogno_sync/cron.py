@@ -170,12 +170,12 @@ class CronWorker:
         for job in jobs:
             try:
                 ok = await self._handler(job)
-            except UnknownCronAction as exc:
+            except UnknownCronAction:
                 # Loud, and WITH THE NAME: a warning that does not say which action is unknown
                 # sends its reader to the database to find out what is being ignored.
                 log.warning(
                     "event=cron_job_orphaned action=%s job_id=%s tenant=%s — no handler for "
-                    "this action; job will NOT re-enqueue", exc.action, job.id, job.tenant_id)
+                    "this action; job will NOT re-enqueue", job.action, job.id, job.tenant_id)
                 await self._store.orphan(job.id)
                 continue
             except Exception:   # noqa: BLE001 — one job's failure must not sink the drain pass

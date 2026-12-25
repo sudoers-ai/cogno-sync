@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import uuid
 
 import pytest
@@ -59,5 +60,99 @@ async def test_the_cap_counts_across_clients_and_the_server_holds_the_ttl(redis_
     try:
         ttl = await client.ttl(f"{CAP_PREFIX}{key}")
         assert 0 < ttl <= 90
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_counter_without_an_expiry_is_given_one_by_the_script(redis_url):
+    key = uuid.uuid4().hex
+    client = client_from_url(redis_url)
+    try:
+        await client.set(f"{CAP_PREFIX}{key}", 7)
+        assert await RedisDailyCap(client, key_prefix=CAP_PREFIX, ttl_seconds=90).hit(key) == 8
+        assert 0 < await client.ttl(f"{CAP_PREFIX}{key}") <= 90
+    finally:
+        await client.delete(f"{CAP_PREFIX}{key}")
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_clients_that_hit_at_the_same_time_lose_no_hit_and_do_not_move_the_expiry(redis_url):
+    """Every hit gets a count of its own, so the sum is exact; and the window the first one opened
+    ends when it said, however many follow."""
+    key, clients, hits = uuid.uuid4().hex, 8, 25
+    reader = client_from_url(redis_url)
+    caps = [RedisDailyCap(url=redis_url, key_prefix=CAP_PREFIX, ttl_seconds=90) for _ in range(clients)]
+    try:
+        assert await caps[0].hit(key) == 1
+        await asyncio.sleep(0.05)
+        opened = await reader.pttl(f"{CAP_PREFIX}{key}")
+        counts = await asyncio.gather(*(cap.hit(key) for cap in caps for _ in range(hits)))
+        assert sorted(counts) == list(range(2, clients * hits + 2))
+        assert int(await reader.get(f"{CAP_PREFIX}{key}")) == clients * hits + 1
+        assert 0 < await reader.pttl(f"{CAP_PREFIX}{key}") <= opened < 90_000
+    finally:
+        await reader.delete(f"{CAP_PREFIX}{key}")
+        await reader.aclose()
+        for cap in caps:
+            await cap._conn().aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_key_that_holds_no_number_is_not_measured_and_not_touched(redis_url, caplog):
+    key = uuid.uuid4().hex
+    client = client_from_url(redis_url)
+    try:
+        await client.set(f"{CAP_PREFIX}{key}", "not a number")
+        assert await RedisDailyCap(client, key_prefix=CAP_PREFIX).hit(key) == 0
+        assert "event=daily_cap_error" in caplog.text and "error=ResponseError" in caplog.text
+        assert await client.get(f"{CAP_PREFIX}{key}") == b"not a number"
+        assert await client.ttl(f"{CAP_PREFIX}{key}") == -1
+    finally:
+        await client.delete(f"{CAP_PREFIX}{key}")
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["eval", "pttl"])
+async def test_a_user_that_may_not_run_the_script_measures_nothing_and_leaves_no_counter(
+        redis_url, command, caplog):
+    """The two commands a server's access list may lack. A counter written before the refusal would
+    have no expiry, and with the day in its key no later hit would come to give it one."""
+    from redis.asyncio import Redis
+    from redis.exceptions import NoPermissionError, ResponseError
+
+    key, user, password = uuid.uuid4().hex, f"synctest-{uuid.uuid4().hex}", uuid.uuid4().hex
+    admin = client_from_url(redis_url)
+    at = admin.connection_pool.connection_kwargs
+    limited = Redis(host=at["host"], port=at["port"], db=at.get("db", 0),
+                    username=user, password=password)
+    try:
+        try:
+            await admin.execute_command("ACL", "SETUSER", user, "on", f">{password}", "~*", "+@all",
+                                        f"-{command}")
+        except (NoPermissionError, ResponseError):
+            pytest.skip("this server does not let the test create a user (ACL SETUSER)")
+        assert await RedisDailyCap(limited, key_prefix=CAP_PREFIX).hit(key) == 0
+        assert "event=daily_cap_error" in caplog.text
+        assert await admin.exists(f"{CAP_PREFIX}{key}") == 0
+    finally:
+        await admin.execute_command("ACL", "DELUSER", user)
+        await admin.delete(f"{CAP_PREFIX}{key}")
+        await limited.aclose()
+        await admin.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_read_only_replica_is_not_measured(caplog):
+    """A replica answers reads and refuses the script's writes, so its ceiling counts nothing."""
+    url = os.environ.get("COGNO_TEST_REDIS_REPLICA_URL", "")
+    if not url:
+        pytest.skip("set COGNO_TEST_REDIS_REPLICA_URL to a read-only replica to run this case")
+    client = client_from_url(url)
+    try:
+        assert await RedisDailyCap(client, key_prefix=CAP_PREFIX).hit(uuid.uuid4().hex) == 0
+        assert "event=daily_cap_error" in caplog.text
     finally:
         await client.aclose()
