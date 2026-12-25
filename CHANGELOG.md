@@ -13,6 +13,14 @@
 - The real-Redis suite's skip reason prints the scheme, host and port of `COGNO_TEST_REDIS_URL`, and
   nothing else of it.
 
+### Fixed
+
+- **`RedisDailyCap` writes the count and the key's expiry in one atomic script.** They were two
+  commands, so a connection lost between them left a counter that never expired and never started
+  again. A counter found without an expiry is given one by its next hit. The adapter now calls `eval`
+  on the client, as the lock and the limiter do, and no longer `incr` and `expire`: a test double of
+  the client needs that method.
+
 ### Added
 
 - `cron` — a queue of scheduled jobs and the pass that drains it: `CronJob`, the `CronStore` port,

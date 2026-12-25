@@ -61,3 +61,16 @@ async def test_the_cap_counts_across_clients_and_the_server_holds_the_ttl(redis_
         assert 0 < ttl <= 90
     finally:
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_counter_without_an_expiry_is_given_one_by_the_script(redis_url):
+    key = uuid.uuid4().hex
+    client = client_from_url(redis_url)
+    try:
+        await client.set(f"{CAP_PREFIX}{key}", 7)
+        assert await RedisDailyCap(client, key_prefix=CAP_PREFIX, ttl_seconds=90).hit(key) == 8
+        assert 0 < await client.ttl(f"{CAP_PREFIX}{key}") <= 90
+    finally:
+        await client.delete(f"{CAP_PREFIX}{key}")
+        await client.aclose()

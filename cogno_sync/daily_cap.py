@@ -50,28 +50,36 @@ class InMemoryDailyCap:
         return self._counts[key]
 
 
+# One script, so a counter and its expiry are written together: a counter whose expiry was lost would
+# never start again. It asks whether the key HAS an expiry, not whether this is the first hit, so a
+# counter that has none is given one.
+_LUA_HIT = """
+local count = redis.call('INCR', KEYS[1])
+if redis.call('PTTL', KEYS[1]) < 0 then
+  redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+return count
+"""
+
+
 class RedisDailyCap(_RedisAdapter):
-    """Shared counter across workers and restarts: ``INCR`` + a TTL that expires the key itself.
+    """Shared counter across workers and restarts: ``INCR`` + a TTL that expires the key itself,
+    in one atomic script (``EVAL``).
 
     The **caller** puts the day in the key (see :func:`utc_day`) — the window then rolls over on
-    its own and yesterday's keys expire, so nothing has to be swept. Only the first hit of a
-    window sets the expiry: re-setting it on every hit would let a caller who keeps hitting the
-    key hold it alive forever, and the count would never reset.
+    its own and yesterday's keys expire, so nothing has to be swept. The hit that creates a key
+    sets its expiry and later hits leave it alone: re-setting it on every hit would let a caller
+    who keeps hitting the key hold it alive forever, and the count would never reset.
     """
 
     def __init__(self, client: Any = None, *, url: str = "", key_prefix: str = "cogno:cap:",
                  ttl_seconds: int = 26 * 3600) -> None:
         super().__init__(client, url=url, key_prefix=key_prefix)
-        self._ttl = ttl_seconds           # > 24h so a day boundary never truncates a window
+        self._ttl = int(ttl_seconds)      # > 24h so a day boundary never truncates a window
 
     async def hit(self, key: str) -> int:
         try:
-            conn = self._conn()
-            full = self._key(key)
-            count = int(await conn.incr(full))
-            if count == 1:                # first hit of the window owns the expiry
-                await conn.expire(full, self._ttl)
-            return count
+            return int(await self._conn().eval(_LUA_HIT, 1, self._key(key), self._ttl))
         except Exception as exc:  # noqa: BLE001 — a cache blip must not wall a legitimate user
             log.warning("event=daily_cap_error key=%s error=%s proceeding_fail_open",
                         key, type(exc).__name__)
