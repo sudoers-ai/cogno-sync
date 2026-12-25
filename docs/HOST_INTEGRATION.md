@@ -305,7 +305,7 @@ message is on its way; that window is the send itself, up to `max_send_s`:
 | --- | --- | --- |
 | cancels it | the message | nothing: there is no row to settle, and a repeating task does not go on |
 | moves it to another hour | the message | the message again, at the new hour |
-| changes the text or the recipient, same hour | the message as it was | nothing: the row ends as delivered, and the new text does not go out |
+| changes the text or the recipient, same hour | the message as it was | nothing: the row ends as delivered, and the new text does not go out (a repeating task has it from the next occurrence on) |
 
 So answer "cancelled" when `cancel` said `True`, and do not promise that nothing arrives in that minute.
 
@@ -316,10 +316,11 @@ Nothing has a window after which it is dropped, and nothing is replayed in a row
 - **A reminder that is not a task is sent, once, however late.** `reminder.late_s` says by how many seconds
   when the sender is called: the library's senders take `text=`, a function of the reminder, so that your words
   can say "this was for Tuesday". `event=reminder_sent` and `on_sent` have it too.
-- **A repeating task fires once.** With `tasks=`, the occurrence it missed is sent late only while it is nearer
-  than the next one: back at 08:20, the message of 08:00 goes out; back after a month, or at 21:00, the task
-  waits for its next normal hour, and `event=reminder_occurrence_missed` says so. The next hour is always
-  taken from now.
+- **A repeating task fires once, at its normal hour** (`hour_to_send`, with `tasks=`). Down over ONE occurrence,
+  that one is sent late while it is nearer than the next: the message of 08:00 goes out at 08:20 and at 15:00,
+  and at 22:00 the task waits for the morning. Down over several, a month of them, the last one goes out only
+  if it came due less than an hour ago, and else the task waits for its next hour. What is not sent is said
+  (`event=reminder_occurrence_missed`), and the next hour is always taken from now.
 - **`every_missed=True`** sends every one of them, one after the other: thirty-one messages for a month of a
   daily task. Ask for it only when each occurrence is a thing of its own.
 - With no `tasks=` the worker does not know the rule: the row that waited is sent when it is found, at whatever
@@ -360,12 +361,13 @@ If a second message would do harm, give your channel an idempotency key made of 
 - **One `add`, when the task is created**, with the id of its row (`task_reminder_id`),
   `kind=KIND_SCHEDULED_TASK`, the `task_id` and the first hour (`next_occurrence(rule, clock.now())`). Never a delete and then an insert.
 - **The worker does the rest**: `ReminderWorker(..., tasks=your_task_store)`. When an occurrence ends, sent,
-  given up on or rehearsed, it writes the next one with `rearm(reminder, after)`, which your store does in
-  ONE statement:
-  `UPDATE reminders SET due_at = :next, … WHERE reminder_id = :id AND tenant_id = :tenant AND task_id = :task
-  AND due_at = :after`, with every other column as in a new row. No row back means that the task was cancelled
-  or moved while the message was on its way, and nothing is written. An `add` there would bring the task
-  back, every day. A sender that arms the next one itself calls `arm_next`, never `add`.
+  given up on or rehearsed, it writes the next one with `rearm(reminder_id, tenant_id, after, due_at)`, which
+  your store does in ONE statement:
+  `UPDATE reminders SET due_at = :due_at, … WHERE reminder_id = :id AND tenant_id = :tenant AND due_at = :after`.
+  It also puts the state back (pending, no attempts, no error, no doubt, no claim) and touches nothing a
+  person wrote, so a text that was changed during the send is the one of the next day. No row back means that
+  the task was cancelled or moved while the message was on its way, and nothing is written. An `add` there
+  would bring the task back, every day. A sender that arms the next one itself calls `arm_next`, never `add`.
 - **To cancel or pause it, two writes in this order**: the record of the task (`set_status`), then its row
   (`cancel`). Before each occurrence the worker reads the record too, so a row that was left behind is closed
   (`event=reminder_withdrawn reason=task_ended`, status `abandoned`) and not sent. To resume it, the record

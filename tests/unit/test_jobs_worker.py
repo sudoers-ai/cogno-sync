@@ -841,6 +841,38 @@ def test_when_the_store_writes_nothing_at_all_a_pass_sends_three_and_stops():
     assert virtual_time.run(one(False)) == [], "with nothing to be read, nothing is sent"
 
 
+async def test_what_the_worker_remembers_of_changed_and_failing_rows_is_bounded(monkeypatch):
+    monkeypatch.setattr("cogno_sync.jobs.worker._REMEMBERED", 2)
+
+    class Half(InMemoryReminderStore):
+        async def due(self, now):
+            return [replace(r, location="") for r in await super().due(now)]
+    w = worker(await filled(*[row(f"r{i}", location="the garden") for i in range(6)], store=Half()), Sender())
+    await w.tick()
+    assert len(w._changed) == 2
+    ids = [f"r{i}" for i in range(6)]
+    w = worker(await filled(*map(row, ids), store=_failing_on(ids)()), Sender())
+    with pytest.raises(ConnectionError):
+        await w.tick()
+    assert len(w._failing) == 2
+
+
+async def test_rows_nobody_got_to_are_not_given_back_after_the_claim_ended():
+    clock, released = Clock(), []
+
+    class Slow(_failing_on({"r0", "r1", "r2"})):
+        async def mark_sent(self, *args):
+            clock.t += 5 if args[0] != "r2" else 200
+            return await super().mark_sent(*args)
+
+        async def release(self, *args):
+            released.append(args)
+    store = await filled(*[row(f"r{i}") for i in range(6)], store=Slow(clock=clock))
+    with pytest.raises(ConnectionError):
+        await worker(store, Sender(), clock=clock).tick()
+    assert released == [], "by then they may be another worker's"
+
+
 async def test_a_row_that_can_be_written_again_takes_its_place_again():
     bad = {"a"}
     store, sender = await filled(row("a"), row("b"), store=_failing_on(bad)()), Sender(FAIL)

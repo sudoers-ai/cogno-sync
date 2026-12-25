@@ -119,7 +119,7 @@ every log call and every `raise` of the package.
 | `cogno_sync.jobs.worker` | `event=reminder_sent` | INFO — delivered and settled; `counted=` is what `on_sent` answered, `late_s=` how long after its hour the pass that sent it began |
 | | `event=reminder_sunk` | INFO — the tenant is rehearsing: nothing left |
 | | `event=reminder_withdrawn` | INFO — the row was read again right before its send and is not what was claimed, so nothing was sent: `reason=cancelled`, `ended` (somebody else settled it), `moved` (it waits for its new hour), `task_ended` (the task of this occurrence is not active any more, or its last day passed: the row is closed) or `changed` (it goes out at the next claim, as it is now). `changed` for EVERY row is a store whose `due` and `get` do not read the same fields: each goes out one claim late |
-| | `event=reminder_occurrence_missed` | an outage lasted so long that the next hour of this repeating task is nearer than the one it missed (`due_at=`): that one is not sent, and the task waits for `next=` |
+| | `event=reminder_occurrence_missed` | an outage passed over this occurrence of a repeating task (`due_at=`): it is too late to be sent, and the task goes on at `next=` |
 | | `event=reminder_send_failed` | the sender raised, or did not answer within `max_send_s` (`error=TimeoutError`); the row is tried again |
 | | `event=reminder_abandoned` | given up on: `error=` is its class, `permanent=True` when the sender said so, `settled=False` when the row had moved and stays queued |
 | | `event=reminder_unsettled` | the message left and `mark_sent` failed, or was cut by a stop. This worker will only mark it; another one, or this one after a restart, would send it again |

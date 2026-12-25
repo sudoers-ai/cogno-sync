@@ -338,9 +338,9 @@ class Copies(InMemoryReminderStore):
         await asyncio.sleep(0)
         return await super().mark_sent(*args)
 
-    async def rearm(self, reminder, after):
+    async def rearm(self, *args):
         await asyncio.sleep(0)
-        return await super().rearm(reminder, after)
+        return await super().rearm(*args)
 
 
 def first(rule_text: str = "daily 08:00", tid: str = "t1", after: datetime = MONDAY, **over) -> Reminder:
@@ -409,6 +409,43 @@ async def test_a_task_cancelled_at_any_step_of_a_pass_never_comes_back(armed_by,
         assert out in ([], [MONDAY + timedelta(hours=8)]), (turn, out)
         assert not [r for r in store._by_id.values() if not r.sent], turn
     assert 5 < came_too_late < 45
+
+
+async def test_new_words_for_a_task_are_kept_whenever_they_arrive():
+    """A person changes the text after 0, 1, 2, … turns of a pass. The occurrence in course may have left with the
+    old one; every later day has the new one, for the next occurrence takes the hour and nothing else."""
+    kept = 0
+    for turn in range(45):
+        store, tasks, out = Copies(), InMemoryScheduledTaskStore(), []
+        await tasks.add(at_eight())
+        await store.add(first())
+
+        class Sender:
+            async def send_outcome(self, reminder):
+                out.append(reminder.summary)
+                for _ in range(4):
+                    await asyncio.sleep(0)
+                return SendOutcome(True)
+        now = [MONDAY + timedelta(hours=8)]
+        w = ReminderWorker(store, Sender(), now_fn=lambda: now[0], max_attempts=3, max_send_s=5, tasks=tasks)
+
+        async def person():
+            for _ in range(turn):
+                await asyncio.sleep(0)
+            there = store._by_id[rec.task_reminder_id("t1")]
+            if there.sent:          # in between the two writes: the store says that it ignored it
+                return False
+            await store.add(replace(there, summary="new words"))
+            return True
+        doing = asyncio.create_task(person())
+        await w.tick()
+        changed = await doing
+        kept += changed
+        for hour in range(1, 24 * 4):
+            now[0] = MONDAY + timedelta(hours=8 + hour)
+            await w.tick()
+        assert out[-3:] == ["new words" if changed else "water the plants"] * 3, turn
+    assert kept > 35
 
 
 async def test_and_an_add_in_a_hook_brings_a_cancelled_task_back_every_day():
@@ -523,13 +560,14 @@ async def test_the_next_occurrence_is_one_write_over_the_row_that_ended():
     assert (there.due_at, there.status, there.sent, there.attempts, there.last_error, there.doubt_channel) == \
         (ended.due_at + timedelta(days=1), "pending", False, 0, "", "")
     assert await rec.arm_next(store, tasks, ended, now=ended.due_at) is None, "it has moved: the second call finds nothing"
-    following = replace(there, due_at=there.due_at + timedelta(days=1))
-    for other in (replace(following, tenant_id="globex"), replace(following, task_id="t2"),
-                  replace(following, kind=""), replace(following, reminder_id="r9")):
-        assert await store.rearm(other, there.due_at) is False
+    following = there.due_at + timedelta(days=1)
+    for rid, tenant in ((there.reminder_id, "globex"), (there.reminder_id, ""), ("r9", "acme")):
+        assert await store.rearm(rid, tenant, there.due_at, following) is False
+    await store.add(Reminder("r9", "acme", there.due_at, "ana", "not a task"))
+    assert await store.rearm("r9", "acme", there.due_at, following) is False
     for bad in (there.due_at, there.due_at - timedelta(days=1)):
         with pytest.raises(ValueError, match="later than"):
-            await store.rearm(replace(there, due_at=bad), there.due_at)
+            await store.rearm(there.reminder_id, "acme", there.due_at, bad)
 
 
 @pytest.mark.parametrize("how, status", [("sent", "delivered"), ("abandoned", "abandoned"),
@@ -546,9 +584,9 @@ async def test_a_task_goes_on_however_its_occurrence_ended(how, status):
             return outcomes[how]
     rearm = store.rearm
 
-    async def seen(reminder, after):
-        ends.append((after, store._by_id[reminder.reminder_id].status))
-        return await rearm(reminder, after)
+    async def seen(reminder_id, tenant_id, after, due_at):
+        ends.append((after, store._by_id[reminder_id].status))
+        return await rearm(reminder_id, tenant_id, after, due_at)
     store.rearm = seen
     now = [MONDAY]
     w = ReminderWorker(store, Sender(), now_fn=lambda: now[0], max_attempts=3, max_send_s=5, tasks=tasks,
@@ -570,8 +608,9 @@ async def test_no_next_occurrence_is_written_for_a_task_that_does_not_go_on(stat
     assert (await store.get(row.reminder_id, "acme")).due_at == row.due_at
 
 
-@pytest.mark.parametrize("call", ["mark_sent", "mark_abandoned", "rearm"])
-async def test_a_task_goes_on_after_a_write_that_failed_and_whoever_asked_is_told(call):
+@pytest.mark.parametrize("call, bad", [("mark_sent", False), ("mark_abandoned", True), ("rearm", False),
+                                       ("rearm", True)])
+async def test_a_task_goes_on_after_a_write_that_failed_and_whoever_asked_is_told(call, bad):
     """The settle fails once: the next claim settles it, sends nothing and arms the next. The arming fails: the
     pass says so, the hooks were still told, and the sweep of the guide finds a row that ended."""
     class Fails(InMemoryReminderStore):
@@ -585,7 +624,6 @@ async def test_a_task_goes_on_after_a_write_that_failed_and_whoever_asked_is_tol
         return await getattr(InMemoryReminderStore, call)(self, *args)
     setattr(Fails, call, once)
     store, tasks, out, told = Fails(), InMemoryScheduledTaskStore(), [], []
-    bad = call == "mark_abandoned"
     await tasks.add(at_eight())
     await store.add(first())
 
@@ -606,7 +644,7 @@ async def test_a_task_goes_on_after_a_write_that_failed_and_whoever_asked_is_tol
         await w.tick()
     await w.tick()
     there = await store.get(rec.task_reminder_id("t1"), "acme")
-    assert told == [eight] and out == [eight] * (2 if bad else 1)
+    assert told == [eight] and out == [eight] * (2 if call == "mark_abandoned" else 1)
     assert (there.due_at, there.sent) == ((eight, True) if call == "rearm" else (eight + timedelta(days=1), False))
 
 
@@ -661,9 +699,9 @@ async def _back_after(down: timedelta, text: str, *, days: int = 3, by_hooks: bo
 async def test_after_31_days_down_a_daily_task_fires_once_and_at_its_normal_hour(back_at, caplog):
     out = await _back_after(timedelta(days=31, hours=back_at, minutes=10), "daily 08:00", days=2)
     today = MONDAY + timedelta(days=31, hours=8)
-    expected = today if back_at < 8 else today + timedelta(days=1)
-    assert [due for due, _at, _late in out] == [expected, expected + timedelta(days=1)]
-    assert all(at - due < timedelta(minutes=5) and late == (at - due).total_seconds() for due, at, late in out)
+    expected = today if back_at <= 8 else today + timedelta(days=1)     # at 08:10 today's is still at its hour
+    assert [due for due, _at, _late in out] == [expected + timedelta(days=d) for d in range(3 if back_at == 8 else 2)]
+    assert all(at - due < timedelta(minutes=16) and late == (at - due).total_seconds() for due, at, late in out)
     lines = [r.getMessage() for r in caplog.records]
     assert [ln.split(" — ")[0] for ln in lines] == [
         f"event=reminder_occurrence_missed id=sched_task:t1 tenant=acme due_at=2031-05-05T08:00:00 "
@@ -700,8 +738,8 @@ async def test_a_short_outage_sends_it_late_and_a_long_one_waits_for_the_nearer_
 
 def test_no_outage_of_any_length_sends_a_task_twice_in_a_row():
     """The property over 300 seeded outages, up to 40 days, of every kind of rule: on the return at most ONE
-    message leaves that is not at a normal hour, it is the late one, it is nearer than the next, and every
-    normal hour after the return is sent, once."""
+    message leaves for an hour that had passed. It is the last one that did; it is the only one that was missed
+    and nearer than the next, or it is less than an hour old. Every hour after the return is sent, once."""
     late_ones = 0
     for seed in range(300):
         r = random.Random(seed)
@@ -720,9 +758,19 @@ def test_no_outage_of_any_length_sends_a_task_twice_in_a_row():
         assert len(late) <= 1, (seed, text, down)
         for due, at, late_s in late:
             late_ones += 1
-            assert at == back and late_s == (back - due).total_seconds()
-            assert back - due < rec.next_occurrence(rule(text), back) - back
+            assert at - back <= timedelta(minutes=30) and late_s == (at - due).total_seconds()
+            following = rec.next_occurrence(rule(text), due)
+            assert following > back, (seed, "a later one had come due")
+            only_one = due == rec.next_occurrence(rule(text), MONDAY)
+            assert back - due < (following - back if only_one else timedelta(hours=1)), seed
     assert 30 < late_ones < 270
+
+
+def test_the_hour_a_task_that_waited_should_send():
+    daily, at = rule("daily 08:00"), lambda day, hour, minute=0: MONDAY + timedelta(days=day, hours=hour, minutes=minute)
+    seen = [rec.hour_to_send(daily, at(0, 8), now) for now in (
+        at(0, 8), at(0, 19, 59), at(0, 20), at(1, 7, 59), at(1, 8), at(1, 8, 59), at(1, 9), at(31, 3))]
+    assert seen == [at(0, 8), at(0, 8), at(1, 8), at(1, 8), at(1, 8), at(1, 8), at(2, 8), at(31, 8)]
 
 
 async def test_a_reminder_that_is_not_a_task_is_sent_however_late_and_can_say_so(caplog):

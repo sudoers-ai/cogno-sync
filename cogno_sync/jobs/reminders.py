@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from datetime import datetime, timezone
 from typing import Callable, Mapping, Optional, Protocol, Union, runtime_checkable
 from zoneinfo import ZoneInfo
@@ -315,11 +315,12 @@ class ReminderStore(Protocol):
     # of whoever calls, never the one of another worker: write who claimed, and compare.
     async def bump_attempt(self, reminder_id: str, due_at: datetime) -> int: ...
     async def note_doubt(self, reminder_id: str, due_at: datetime, channel: str) -> bool: ...
-    # An occurrence of a repeating task has ended: the row becomes the NEXT one (pending, no attempts, no
-    # error, no doubt, no claim), if it is still there, of this tenant and task, and still at `after`, the hour
-    # that ended. ONE write, never a read and then a write: a task that is cancelled at that moment must not
-    # come back. `False`, and nothing is written, when it was cancelled or moved.
-    async def rearm(self, reminder: Reminder, after: datetime) -> bool: ...
+    # An occurrence of a repeating task has ended: its row becomes the NEXT one, at `due_at` (pending, no
+    # attempts, no error, no doubt, no claim), if it is still there and still at `after`, the hour that ended.
+    # ONE write, never a read and then a write: a task that is cancelled at that moment must not come back.
+    # It touches NOTHING a person wrote, for the text may have been changed during the send. `False`, and
+    # nothing is written, when the row was cancelled or moved.
+    async def rearm(self, reminder_id: str, tenant_id: str, after: datetime, due_at: datetime) -> bool: ...
     # The claim was not used: the row may be claimed again at once, and pays no attempt.
     async def release(self, reminder_id: str, due_at: datetime) -> bool: ...
     async def get(self, reminder_id: str, tenant_id: str) -> "Optional[Reminder]": ...
@@ -434,16 +435,16 @@ class InMemoryReminderStore:
         r.doubt_channel = channel
         return True
 
-    async def rearm(self, reminder: Reminder, after: datetime) -> bool:
-        if wall_hour(reminder.due_at) <= after:
+    async def rearm(self, reminder_id: str, tenant_id: str, after: datetime, due_at: datetime) -> bool:
+        if wall_hour(due_at) <= after:
             raise ValueError("the next occurrence is later than the one that ended")
-        r = self._claimed(reminder.reminder_id, after)
-        if (r is None or r.tenant_id != reminder.tenant_id or r.task_id != reminder.task_id
-                or not r.kind == reminder.kind == KIND_SCHEDULED_TASK):
+        r = self._claimed(reminder_id, after)
+        if r is None or not tenant_id or r.tenant_id != tenant_id or r.kind != KIND_SCHEDULED_TASK:
             return False
-        _afresh(reminder)
-        self._by_id[reminder.reminder_id] = reminder
-        self._claims.pop(reminder.reminder_id, None)
+        r = replace(r, due_at=due_at, sent=False, status=STATUS_PENDING)    # the one that ended is somebody's
+        _afresh(r)
+        self._by_id[reminder_id] = r
+        self._claims.pop(reminder_id, None)
         return True
 
     async def release(self, reminder_id: str, due_at: datetime) -> bool:

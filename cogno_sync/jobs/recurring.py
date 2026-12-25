@@ -23,9 +23,8 @@ end of one occurrence and that write leaves no next one: when you start, and eve
 each active task that has no pending row.
 
 **After an outage a task is not replayed.** The next hour is taken from now, not from the occurrence that
-ended, so a month down is one row and not thirty. An occurrence that is late is still sent while it is nearer
-than the next one (:func:`is_over`): 08:20 for 08:00, but not on the following morning. After that the task
-waits for its next normal hour. ``every_missed=True`` asks for the other thing.
+ended, so a month down is one message and not thirty, at the task's normal hour: :func:`hour_to_send` says
+which. ``every_missed=True`` asks for the other thing.
 
 To cancel a task (or to pause it), change its record FIRST and then ``cancel`` its row. In that order, the
 two together stop it wherever the worker is; a row that was left behind is closed, and not sent.
@@ -36,7 +35,7 @@ from __future__ import annotations
 import calendar
 import hashlib
 import random
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Collection, Optional, Protocol, runtime_checkable
 
@@ -197,10 +196,23 @@ def draw_due(rule: TaskRule, planned: datetime, rng: Any) -> datetime:
     return planned + timedelta(minutes=rng.randint(0, rule.jitter_min))
 
 
-def is_over(rule: TaskRule, due_at: datetime, now: datetime) -> bool:
-    """Is the occurrence of ``due_at`` so late that the task should wait for its next hour? It is, once the
-    next one is as near to ``now`` as the one that was missed."""
-    return now - due_at >= next_occurrence(rule, now) - now
+#: After several missed occurrences, how late the last of them may be and still be "at its normal hour".
+_SAME_HOUR = timedelta(hours=1)
+
+
+def hour_to_send(rule: TaskRule, due_at: datetime, now: datetime) -> datetime:
+    """A row has been due since ``due_at``, and it is ``now``. The occurrence its task should send: ``due_at``
+    itself, a later one that has come due since, or the next one, which is still to come.
+
+    * Nothing else came due since: ``due_at``, however late, while it is nearer than the next one. 08:00 is sent
+      at 08:20 and at 15:00, and not at 22:00.
+    * One or more did, so the service was down over whole occurrences: the last of them when it came due less
+      than an hour ago, and else the next one. The task is back at its normal hour, with ONE message."""
+    last, following = due_at, next_occurrence(rule, due_at)
+    while following <= now:
+        last, following = following, next_occurrence(rule, following)
+    late = now - last
+    return last if (late < following - now if last == due_at else late < _SAME_HOUR) else following
 
 
 async def arm_next(reminders: Any, tasks: Any, ended: Reminder, *, now: datetime,
@@ -224,7 +236,7 @@ async def arm_next(reminders: Any, tasks: Any, ended: Reminder, *, now: datetime
     following = draw_due(task.rule, next_occurrence(task.rule, hour if every_missed else max(now, hour)), rng)
     if task.until is not None and following > task.until:
         return None
-    return following if await reminders.rearm(replace(ended, due_at=following), hour) else None
+    return following if await reminders.rearm(ended.reminder_id, ended.tenant_id, hour, following) else None
 
 
 # ── the ids ──────────────────────────────────────────────────────────────────────────────

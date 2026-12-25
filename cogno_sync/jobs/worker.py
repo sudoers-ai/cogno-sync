@@ -49,6 +49,7 @@ import asyncio
 import contextlib
 import logging
 import math
+import random
 import time
 from collections import OrderedDict
 from datetime import datetime
@@ -56,7 +57,7 @@ from typing import Any, Awaitable, Callable, Collection, Coroutine, Mapping, Opt
 
 from cogno_sync._numbers import count, seconds
 from cogno_sync.jobs._calls import apart, ended, followed, hook, leave
-from cogno_sync.jobs.recurring import STATUS_ACTIVE, arm_next, is_over
+from cogno_sync.jobs.recurring import STATUS_ACTIVE, arm_next, draw_due, hour_to_send
 from cogno_sync.jobs.reminders import ERROR_OTHER, KIND_SCHEDULED_TASK, Reminder, asked_for, error_class
 from cogno_sync.jobs.senders import Digest, SendOutcome, classify_send_exception, shown
 from cogno_sync.workers.heartbeat import watched
@@ -92,8 +93,8 @@ class ReminderWorker:
     on: when an occurrence ends, however it ended, the worker writes the next one
     (:func:`~cogno_sync.jobs.recurring.arm_next`). It also asks it before each occurrence, and one whose task
     is not active is closed without sending. A row with a ``task_id`` it does not hold is such a one. After an
-    outage a task fires ONCE, at its next normal hour (or right away, while the hour it missed is the nearer
-    of the two); a reminder that is not a task is always sent, however late, with ``reminder.late_s`` for the
+    outage a task fires ONCE and at its normal hour (:func:`~cogno_sync.jobs.recurring.hour_to_send`); a
+    reminder that is not a task is always sent, however late, with ``reminder.late_s`` for the
     sender to say so.
 
     What the application may be told:
@@ -274,12 +275,10 @@ class ReminderWorker:
     def _of_task(self, r: Reminder) -> bool:
         return self._tasks is not None and r.kind == KIND_SCHEDULED_TASK and bool(r.task_id)
 
-    async def _go_on(self, r: Reminder, key: "tuple[str, str, datetime]", now: datetime) -> "Optional[datetime]":
+    async def _go_on(self, r: Reminder, key: "tuple[str, str, datetime]", now: datetime) -> None:
         """This occurrence is over: the row becomes the next one, unless its task ended or the row moved."""
-        if not self._of_task(r):
-            return None
-        return await arm_next(self._store, self._tasks, r, after=key[2], now=now,
-                              every_missed=self._every_missed)
+        if self._of_task(r):
+            await arm_next(self._store, self._tasks, r, after=key[2], now=now, every_missed=self._every_missed)
 
     async def _look(self, was: Reminder, key: "tuple[str, str, datetime]", claimed: "tuple[object, ...]",
                     until: float, now: datetime) -> "Optional[Reminder]":
@@ -289,12 +288,15 @@ class ReminderWorker:
         if self._of_task(was):
             task = await self._tasks.get(was.task_id, tenant_id)
             goes_on = task is not None and task.status == STATUS_ACTIVE
-            if goes_on and not self._every_missed and is_over(task.rule, due_at, now):
-                following = await self._go_on(was, key, now)
-                if following is not None:
+            hour = hour_to_send(task.rule, due_at, now) if goes_on and not self._every_missed else due_at
+            if hour != due_at:
+                if hour > now:
+                    hour = draw_due(task.rule, hour, random)
+                if (task.until is None or hour <= task.until) and await self._store.rearm(
+                        reminder_id, tenant_id, due_at, hour):
                     log.warning("event=reminder_occurrence_missed id=%s tenant=%s due_at=%s next=%s — too late "
-                                "to be sent; the task waits for its next hour", reminder_id, tenant_id,
-                                due_at.isoformat(), following.isoformat())
+                                "to be sent; the task goes on at that hour", reminder_id, tenant_id,
+                                due_at.isoformat(), hour.isoformat())
                     return None
                 goes_on = False         # it was past its last day, or the row was cancelled or moved just now
             if not goes_on:
