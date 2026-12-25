@@ -7,6 +7,14 @@
   `UnknownCronAction` ends a job the handler has no code for as `ORPHANED`, with a warning that
   names the action (`event=cron_job_orphaned`). An interval is elapsed seconds from the end of a run,
   never a wall clock. The durable store is the caller's; the port says what it must guarantee.
+- `inflight` — how many turns this process is running and how old the oldest is: `InflightTurns`
+  (`begin`/`end`, `carried`, `turn`) and `health_fields`. A delivery counts once, from its acceptance
+  until the last of its turns ends, also when the task that opened a turn ended first; work that may
+  outlive its turn opens one of its own. A turn that raises, is cancelled or belongs to a stream the
+  client abandoned is released exactly once, and the README has the ASGI middleware that releases the
+  token of a request whose task never started. "Nobody counts" is `None`, never `0`. **This widens
+  what the library owns**: until now it coordinated processes; it now also owns the count that a
+  graceful stop of ONE process waits on.
 - `asgi` — a bounded body read for an ASGI application, behind the `[fastapi]` extra:
   `read_bounded` reads a request body under a byte ceiling and an optional deadline and answers
   the refusal itself (`BODY_TOO_LARGE`, `BODY_TOO_SLOW`); `capped_body_route` is a route class that

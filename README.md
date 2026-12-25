@@ -11,7 +11,8 @@ Two things, and the second is newer than the first:
 1. **Coordination between processes**: the four ports in the table below, a lock that fails
    closed, a sliding window, and the skeleton of a background worker.
 2. **The life of one process**: a queue of scheduled jobs and the pass that drains it
-   (`cogno_sync.cron`).
+   (`cogno_sync.cron`), and how many turns the process is running right now
+   (`cogno_sync.inflight`), which is what a graceful stop waits on.
 
 What a job does, which keys and limits apply, and what a person reads are yours.
 
@@ -259,6 +260,78 @@ while running:
   zone yourself.
 - **The durable store is yours**, behind the `CronStore` port. It must acquire atomically, and its
   claims must expire: nothing here recovers a job whose process died while running it.
+
+## What this process is running right now
+
+A supervisor that stops a process in the middle of a turn cuts it in half. `cogno_sync.inflight`
+is the number it waits on:
+
+```python
+from cogno_sync.inflight import InflightTurns, health_fields
+
+turns = InflightTurns()
+
+# in the request that accepts a delivery: counted BEFORE the 202 goes out, ONE token per request
+token = turns.begin()
+request.scope["inflight_tokens"].append(token)      # the middleware below releases it in any case
+background.add_task(deliver, token, messages)
+
+async def deliver(token, messages):
+    with turns.carried(token):              # released on a return, an error, a cancellation
+        for message in messages:            # one request may carry several
+            try:
+                await answer(message)
+            except Exception as exc:        # an error in one message does not stop the others
+                log.error("event=answer_failed error=%s", type(exc).__name__)
+            # a CancelledError is not an Exception: it ends the loop, wherever it came from, and the
+            # messages behind it are not answered
+
+async def answer(message):
+    with turns.turn():                      # counts by itself when nobody counted it already
+        ...
+
+# in the health payload: {"inflight": 1, "inflight_oldest_s": 4.2}
+health = {"status": "ok", **health_fields(app.state)}      # reads app.state.inflight
+```
+
+A token is released only by code that runs, and a request can end before `deliver` starts. This
+middleware releases it when the request is over, background tasks included, however it ended:
+
+```python
+class ReleaseTokens:
+    def __init__(self, app, turns):
+        self.app, self.turns = app, turns
+
+    async def __call__(self, scope, receive, send):
+        tokens = scope["inflight_tokens"] = []
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            for token in tokens:
+                self.turns.end(token)       # does nothing when `carried` released it already
+
+app.add_middleware(ReleaseTokens, turns=turns)
+```
+
+- **Without it a token stays held, on a process that goes on living**, when the route raises after
+  `begin()` or returns an invalid response; when a timeout cancels the request; when the client leaves
+  before the first byte; and when a request added several background tasks and one that raised stopped
+  the ones behind it. Every later stop would then wait its whole deadline.
+- **Work that may outlive its turn opens a `turn()` of its own**, as its first step. A turn counts for
+  as long as its `with` lasts: a `gather` that raises leaves the other tasks running, and cancelling
+  an `asyncio.to_thread` does not stop its thread. With a turn of their own the delivery still counts,
+  and still once; without one the process reads 0 while they run.
+- **A task that nobody waits for takes a token of its own**, with `begin()` before the task is created,
+  and gives it back in the task's done callback; the docstring of `begin` has the three lines.
+- **A turn that raises, is cancelled or is abandoned leaves the count**, and only once. `carried` also
+  holds around the body of a streamed response that the client stops reading.
+- **One token, one task.** Of two tasks that carry the same token, the first to end releases it, and
+  the second is not counted until it opens a turn. For several messages, use one task, as above.
+- **`inflight_oldest_s` is the age of a delivery**, from its acceptance. A turn that a long task opens
+  while the delivery that created it is in flight has that delivery's age, not its own.
+- **`None` in both fields means that nobody is counting**, and it is never written as a `0`: a `0` tells
+  the supervisor that it may stop the process.
+- **The count is of one process**; add the processes up yourself if you run several.
 
 ## Install
 

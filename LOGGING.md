@@ -38,6 +38,8 @@ path, so the hot-path reasoning above does not reach them:**
 knows its action, so it did not run and will not be enqueued again. A handler's own exception is NOT
 logged here (the job is `FAILED` in the store); log it in the handler, which knows what it was doing.
 
+`cogno_sync.inflight` logs nothing: it is a number to read, in your health payload.
+
 `cogno_sync.sliding_window` logs nothing. Its stores return the decision, and its Redis store
 raises instead of failing open, so the line that says "not limiting right now" is the caller's.
 
