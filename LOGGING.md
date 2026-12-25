@@ -103,6 +103,7 @@ every log call and every `raise` of the package.
 | | `event=inprocess_workers_orphan_check_failed` | the same check could not read the workers: any of these may run in no process |
 | `cogno_sync.cron` | `event=cron_job_orphaned` | the handler has no code for this `action` — the job did not run and will not be enqueued again |
 | `cogno_sync.jobs.reminders` | `event=reminder_tz_invalid` | the declared time zone is unknown and the `fallback` you named is in use: hours are read in ANOTHER zone until it is fixed |
+| | `event=reminder_add_ignored` | a reminder was scheduled over a row that has already ended (`status=` says how): nothing will be sent for it. The next occurrence of a repeating task is not this case |
 | `cogno_sync.jobs.senders` | `event=reminder_no_recipient` | the row has nobody to send to |
 | | `event=reminder_no_channel` | no channel is known for this person in this tenant — nothing was sent |
 | | `event=reminder_identity_error` | the directory could not say which channel the person is on |

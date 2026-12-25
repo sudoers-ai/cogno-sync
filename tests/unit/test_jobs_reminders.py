@@ -190,6 +190,49 @@ async def test_each_end_says_which_it_was_and_is_not_undone_by_scheduling_again(
     assert await store.note_doubt("r1", r.due_at, "wa") is False
 
 
+def occurrence(due: datetime = NOON, **over) -> Reminder:
+    return row(due=due, **{**dict(kind=rem.KIND_SCHEDULED_TASK, task_id="t1"), **over})
+
+
+@pytest.mark.parametrize("end", ["delivered", "abandoned", "rehearsed"])
+async def test_the_next_occurrence_of_a_task_starts_its_row_afresh(end, caplog):
+    store = InMemoryReminderStore()
+    over = dict(status=end, attempts=3, last_error="transport", doubt_channel="wa", delivered_at=NOON)
+    await store.add(occurrence(**over))
+    await store.add(occurrence(NOON + timedelta(days=1), **over))      # a copy of the one that ended
+    r = await store.get("r1", "acme")
+    assert (r.sent, r.status, r.attempts, r.last_error, r.doubt_channel, r.delivered_at) == \
+        (False, "pending", 0, "", "", None)
+    assert await store.due(NOON) == [] and len(await store.due(NOON + timedelta(days=1))) == 1
+    assert not caplog.records
+
+
+LATER = NOON + timedelta(days=1)
+
+
+@pytest.mark.parametrize("ended, again", [
+    (dict(), dict(due=NOON)), (dict(), dict(due=NOON - timedelta(days=1))), (dict(), dict(task_id="t2")),
+    (dict(), dict(kind="")), (dict(kind=""), dict()), (dict(kind="", task_id=""), dict(kind="", task_id="")),
+], ids=["same hour", "earlier", "another task", "a task no more", "not a task before", "never a task"])
+async def test_an_add_over_a_row_that_ended_is_ignored_and_said(ended, again, caplog):
+    store = InMemoryReminderStore()
+    await store.add(occurrence(**ended, status="delivered"))
+    await store.add(occurrence(**{"due": LATER, **again}))
+    assert (await store.get("r1", "acme")).status == "delivered"
+    assert await store.due(NOON + timedelta(days=9)) == []
+    assert "event=reminder_add_ignored id=r1 tenant=acme status=delivered" in caplog.text
+    assert len(caplog.records) == 1 and "hello" not in caplog.text
+
+
+async def test_an_occurrence_that_has_not_ended_moves_with_what_it_carries():
+    """It was tried and is put off: it is the same occurrence, and what is known of it is kept."""
+    store = InMemoryReminderStore()
+    await store.add(occurrence())
+    await store.add(occurrence(LATER, attempts=1, doubt_channel="wa"))
+    r = await store.get("r1", "acme")
+    assert (r.due_at, r.sent, r.attempts, r.doubt_channel) == (LATER, False, 1, "wa")
+
+
 async def test_a_claim_ends_with_its_row():
     store = InMemoryReminderStore(lease_s=30)
     for rid in ("sent", "abandoned", "rehearsed", "cancelled"):

@@ -15,7 +15,11 @@ daylight-saving change, so everything here works on naive datetimes of one zone
 N seconds, see :mod:`cogno_sync.cron`.
 
 One :class:`ScheduledTask` is the authoritative record. What fires is ONE reminder row per task, its next
-occurrence (:func:`task_reminder_id`), which is moved forward each time.
+occurrence (:func:`task_reminder_id`), which is moved forward each time: ``add`` the next one, with
+``kind=KIND_SCHEDULED_TASK`` and a later hour, when this one ends. A worker calls ``on_sent`` after a
+delivery and the sender's ``on_abandoned_row`` after a give-up, and both are the place for it. Neither
+runs for a rehearsal, nor for a process that stops right there, and one that fails is not called again:
+when you start, and from time to time, arm every active task that has no pending row.
 """
 
 from __future__ import annotations
@@ -217,7 +221,8 @@ def action_task_id(tenant_id: str, action: str, key: str) -> str:
 
 def task_reminder_id(task_id: str) -> str:
     """The id of the ONE reminder row of a task. It names the task and not the hour, so arming the next
-    occurrence moves the row, and cancelling the task removes it."""
+    occurrence moves the row (or starts it afresh, when the last one has ended), and cancelling the task
+    removes it."""
     return "sched_task:" + task_id
 
 

@@ -223,6 +223,16 @@ class Reminder:
             self.status = STATUS_DELIVERED
 
 
+def is_next_occurrence(there: Reminder, new: Reminder) -> bool:
+    """Is ``new`` the NEXT occurrence of the repeating task whose last one is ``there``, a row that ended?
+
+    A task has ONE row (:func:`~cogno_sync.jobs.recurring.task_reminder_id`), so the two share an id, and
+    every store asks this in ``add`` before it takes ``new`` for something already over. The hour must be
+    LATER: the same one again is the same occurrence, and it is not sent twice."""
+    return (there.sent and there.kind == new.kind == KIND_SCHEDULED_TASK
+            and there.task_id == new.task_id and new.due_at > there.due_at)
+
+
 class OwnedByAnotherTenant(ValueError):
     """The id already names a row of another tenant. Nothing was written."""
 
@@ -230,7 +240,7 @@ class OwnedByAnotherTenant(ValueError):
 # ── the store ────────────────────────────────────────────────────────────────────────────
 @runtime_checkable
 class ReminderStore(Protocol):
-    """Where the rows live. Four guarantees make a second message, or another tenant's, impossible to
+    """Where the rows live. Five guarantees make a second message, or another tenant's, impossible to
     cause from here; an adapter that skips one of them has it back.
 
     * **``due`` CLAIMS what it returns**, atomically: no other caller, in this process or another, is
@@ -240,8 +250,12 @@ class ReminderStore(Protocol):
     * **Every settle is CONDITIONAL on ``due_at``**, the value the row had when it was claimed. A row
       that moved in the meantime refuses (``False``, ``0``) and keeps its new hour. The argument has no
       default: a guard that may be left out is one that switches itself off.
-    * **``add`` is idempotent on ``reminder_id`` and never revives a terminal row**, and it refuses an
-      id that belongs to ANOTHER tenant (:class:`OwnedByAnotherTenant`) instead of taking the row over.
+    * **``add`` is idempotent on ``reminder_id`` and never revives a terminal row**, with one exception:
+      the next occurrence of the same task (:func:`is_next_occurrence`) starts the row afresh, pending
+      and with no trace of the last one. Any other ``add`` over a row that ended sends nothing, and is
+      SAID (``event=reminder_add_ignored``).
+    * **``add`` never changes the TENANT of a row.** An id that belongs to another one is an error
+      (:class:`OwnedByAnotherTenant`) and nothing is written. In SQL the condition is part of the upsert.
     * **``get`` and ``cancel`` take the tenant.** It is required, and an empty one finds nothing.
     """
 
@@ -300,9 +314,16 @@ class InMemoryReminderStore:
         self._put(existing, reminder)
 
     def _put(self, existing: "Optional[Reminder]", reminder: Reminder) -> None:
+        if existing is not None and is_next_occurrence(existing, reminder):
+            # Often a copy of the occurrence that has just ended, so its end is not taken from it.
+            reminder.sent, reminder.status, reminder.delivered_at = False, STATUS_PENDING, None
+            reminder.last_error, reminder.attempts, reminder.doubt_channel = "", 0, ""
         # Scheduling again refreshes the hour and the text, never the end: a terminal row stays
         # terminal, and stays the SAME terminal.
-        if existing is not None and existing.sent:
+        elif existing is not None and existing.sent:
+            log.warning("event=reminder_add_ignored id=%s tenant=%s status=%s — this row has ended, and "
+                        "scheduling it again sends nothing", reminder.reminder_id, reminder.tenant_id,
+                        existing.status)
             reminder.sent = True
             reminder.status = existing.status
             reminder.delivered_at = existing.delivered_at

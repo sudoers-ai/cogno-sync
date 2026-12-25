@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -10,7 +11,10 @@ import pytest
 from cogno_sync.jobs import recurring as rec
 from cogno_sync.jobs.recurring import (InMemoryScheduledTaskStore, ScheduledTask, ScheduledTaskStore, TaskRule,
                                        UnguardedScheduledTaskStore, draw_due, next_occurrence, parse_rule)
-from cogno_sync.jobs.reminders import OwnedByAnotherTenant
+from cogno_sync.jobs.reminders import (KIND_SCHEDULED_TASK, InMemoryReminderStore, OwnedByAnotherTenant,
+                                       Reminder)
+from cogno_sync.jobs.senders import SendOutcome
+from cogno_sync.jobs.worker import ReminderWorker
 
 
 def rule(text: str, **kw) -> TaskRule:
@@ -270,3 +274,43 @@ async def test_the_unguarded_store_has_none_of_it():
 
 def test_an_operation_answers_whether_it_happened_and_a_sentence():
     assert rec.ScheduleTaskResult(True, "done").ok
+
+
+# ── a task that goes on ──────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("copy", [False, True], ids=["a new row", "a copy of the last"])
+@pytest.mark.parametrize("fails", [lambda i: False, lambda i: i % 3 == 0, lambda i: True],
+                         ids=["all sent", "one in three abandoned", "all abandoned"])
+@pytest.mark.parametrize("text", ["daily 08:00", "weekly mon,thu 08:00"])
+async def test_a_task_armed_from_the_hooks_fires_every_time_it_is_due(text, fails, copy):
+    """Thirty days, a pass every hour. The next occurrence is added where the last one ends."""
+    first, days = datetime(2031, 5, 5), 30                      # a Monday, at midnight
+    due = [d for d in (first + timedelta(days=i, hours=8) for i in range(days))
+           if text.startswith("daily") or d.weekday() in (0, 3)]
+    store, fired, ends = InMemoryReminderStore(), [], []
+
+    def armed(after: datetime) -> Reminder:
+        return Reminder(reminder_id=rec.task_reminder_id("t1"), tenant_id="acme", recipient="ana",
+                        summary="water the plants", kind=KIND_SCHEDULED_TASK, task_id="t1",
+                        due_at=rec.next_occurrence(rule(text), after))
+
+    async def arm(reminder, *reason):
+        ends.append((await store.get(reminder.reminder_id, "acme")).status)
+        following = armed(reminder.due_at)
+        await store.add(replace(reminder, due_at=following.due_at) if copy else following)
+
+    class Sender:
+        on_abandoned_row = staticmethod(arm)
+
+        async def send_outcome(self, reminder):
+            fired.append(reminder.due_at)
+            bad = fails(len(fired) - 1)
+            return SendOutcome(not bad, "transport" if bad else "", permanent=bad)
+    await store.add(armed(first))
+    now = [first]
+    worker = ReminderWorker(store, Sender(), now_fn=lambda: now[0], max_attempts=3, max_send_s=5, on_sent=arm)
+    for hour in range(days * 24):
+        now[0] = first + timedelta(hours=hour)
+        await worker.tick()
+    assert fired == due
+    assert ends == ["abandoned" if fails(i) else "delivered" for i in range(len(due))]
