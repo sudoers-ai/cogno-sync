@@ -15,24 +15,28 @@ daylight-saving change, so everything here works on naive datetimes of one zone
 N seconds, see :mod:`cogno_sync.cron`.
 
 One :class:`ScheduledTask` is the authoritative record. What fires is ONE reminder row per task, its next
-occurrence (:func:`task_reminder_id`), which is moved forward each time: ``add`` the next one, with
-``kind=KIND_SCHEDULED_TASK`` and a later hour, when this one ends. Build it as a new row: a copy keeps
-the attempts of the last one when that one could not be settled. A worker calls ``on_sent`` after a
-delivery and the sender's ``on_abandoned_row`` after a give-up, and both are the place for it. Neither
-runs for a rehearsal, nor for a process that stops right there, and one that fails is not called again:
-when you start, and from time to time, arm every active task that has no pending row.
+occurrence (:func:`task_reminder_id`). You ``add`` the first one; from then on the row is moved forward each
+time an occurrence ends (:func:`arm_next`), by the :class:`~cogno_sync.jobs.worker.ReminderWorker` that was
+given ``tasks=``. It is moved only while the task is active and the row is still there, in one write, so a
+task that is cancelled while its message is being sent does not come back. A process that stops between the
+end of one occurrence and that write leaves no next one: when you start, and every hour, ``add`` one for
+each active task that has no pending row.
+
+To cancel a task (or to pause it), change its record FIRST and then ``cancel`` its row. In that order, the
+two together stop it wherever the worker is; a row that was left behind is closed, and not sent.
 """
 
 from __future__ import annotations
 
 import calendar
 import hashlib
-from dataclasses import dataclass, field
+import random
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, Collection, Optional, Protocol, runtime_checkable
 
 from cogno_sync._numbers import count
-from cogno_sync.jobs.reminders import OwnedByAnotherTenant
+from cogno_sync.jobs.reminders import OwnedByAnotherTenant, Reminder
 
 RULE_DAILY = "daily"
 RULE_WEEKLY = "weekly"
@@ -186,6 +190,24 @@ def draw_due(rule: TaskRule, planned: datetime, rng: Any) -> datetime:
     if rule.jitter_min <= 0:
         return planned
     return planned + timedelta(minutes=rng.randint(0, rule.jitter_min))
+
+
+async def arm_next(reminders: Any, tasks: Any, ended: "Reminder", *, after: "Optional[datetime]" = None,
+                   rng: Any = random) -> bool:
+    """An occurrence ended: write the one that follows, if the task still goes on. ``True`` when written.
+
+    A worker with ``tasks=`` calls it. Without that, call it yourself from ``on_sent`` and from the sender's
+    ``on_abandoned_row``, and never ``add`` there: an ``add`` brings back a task that was cancelled while its
+    message was being sent. ``after`` is the hour that ended (``ended.due_at``). It writes nothing when the
+    task is not active, when the next hour is past its ``until``, and when the row was cancelled or moved."""
+    hour = ended.due_at if after is None else after
+    task = await tasks.get(ended.task_id, ended.tenant_id)
+    if task is None or task.status != STATUS_ACTIVE:
+        return False
+    following = draw_due(task.rule, next_occurrence(task.rule, hour), rng)
+    if task.until is not None and following > task.until:
+        return False
+    return bool(await reminders.rearm(replace(ended, due_at=following), hour))
 
 
 # ── the ids ──────────────────────────────────────────────────────────────────────────────

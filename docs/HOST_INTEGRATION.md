@@ -277,7 +277,7 @@ message is on its way; that window is the send itself, up to `max_send_s`:
 
 | During the send, somebody | The person receives | And then |
 | --- | --- | --- |
-| cancels it | the message | nothing: there is no row to settle |
+| cancels it | the message | nothing: there is no row to settle, and a repeating task does not go on |
 | moves it to another hour | the message | the message again, at the new hour |
 | changes the text or the recipient, same hour | the message as it was | nothing: the row ends as delivered, and the new text does not go out |
 
@@ -294,8 +294,7 @@ says so (`event=reminder_abandoned`). One may be repeated when
 4. **the settle fails and another process claims the row**, or this one after a restart. The worker that
    sent it remembers that it did, and only marks it; nobody else knows (`event=reminder_unsettled`);
 5. **the settle is late**: `mark_sent` lands after the claim has ended, and another worker already has the
-   row. One that is late by a whole period of a repeating task arms, from `on_sent`, an occurrence that was
-   already sent.
+   row.
 
 If a second message would do harm, give your channel an idempotency key made of `reminder_id` and `due_at`.
 
@@ -303,12 +302,22 @@ If a second message would do harm, give your channel an idempotency key made of 
 
 - **The rule**: `next_occurrence` is strictly after the instant you give, on the same wall clock, and
   `draw_due` draws a minute inside a window you allowed with `max_jitter_min`.
-- **Arming**: when an occurrence ends, `add` the next one, with the same id (`task_reminder_id`),
-  `kind=KIND_SCHEDULED_TASK` and a later hour. `on_sent` and the sender's `on_abandoned_row` are the two
-  places. Build it as a new `Reminder`: over a row that could not be settled, a copy keeps its attempts.
-- **A look at start-up, and from time to time.** A process that stops between the end of one occurrence and
-  the next `add` ends the series, and so does a hook that fails; a rehearsal calls no hook at all. Arm
-  every active task that has no pending row. Doing it twice is harmless.
+- **One `add`, when the task is created**, with the id of its row (`task_reminder_id`),
+  `kind=KIND_SCHEDULED_TASK`, the `task_id` and the first hour. Never a delete and then an insert.
+- **The worker does the rest**: `ReminderWorker(..., tasks=your_task_store)`. When an occurrence ends, sent,
+  given up on or rehearsed, it writes the next one with `rearm(reminder, after)`, which your store does in
+  ONE statement:
+  `UPDATE reminders SET due_at = :next, … WHERE reminder_id = :id AND tenant_id = :tenant AND task_id = :task
+  AND due_at = :after`, with every other column as in a new row. No row back means that the task was cancelled
+  or moved while the message was on its way, and nothing is written. An `add` there would bring the task
+  back, every day. A sender that arms the next one itself calls `arm_next`, never `add`.
+- **To cancel or pause it, two writes in this order**: the record of the task (`set_status`), then its row
+  (`cancel`). Before each occurrence the worker reads the record too, so a row that was left behind is closed
+  (`event=reminder_withdrawn reason=task_ended`, status `abandoned`) and not sent. To resume it, the record
+  and then an `add` with the next hour.
+- **A sweep at start-up and every hour.** A process that stops between the end of one occurrence and the next
+  write ends the series. Find the active tasks, and `add` the next hour only for those whose row is not there
+  or has ended (`there is None or there.sent`): over a pending row it would move an occurrence that is due.
 
 ## 10. What stays out of the library
 

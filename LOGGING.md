@@ -118,14 +118,14 @@ every log call and every `raise` of the package.
 | | `event=reminder_would_send` | INFO — `LoggingReminderSender`: nothing left |
 | `cogno_sync.jobs.worker` | `event=reminder_sent` | INFO — delivered and settled; `counted=` is what `on_sent` answered |
 | | `event=reminder_sunk` | INFO — the tenant is rehearsing: nothing left |
-| | `event=reminder_withdrawn` | INFO — the row was read again right before its send and is not what was claimed, so nothing was sent: `reason=cancelled`, `ended` (somebody else settled it), `moved` (it waits for its new hour) or `changed` (it goes out at the next claim, as it is now). `changed` for EVERY row is a store whose `due` and `get` do not read the same fields: each goes out one claim late |
+| | `event=reminder_withdrawn` | INFO — the row was read again right before its send and is not what was claimed, so nothing was sent: `reason=cancelled`, `ended` (somebody else settled it), `moved` (it waits for its new hour), `task_ended` (the task of this occurrence is not active any more: the row is closed) or `changed` (it goes out at the next claim, as it is now). `changed` for EVERY row is a store whose `due` and `get` do not read the same fields: each goes out one claim late |
 | | `event=reminder_send_failed` | the sender raised, or did not answer within `max_send_s` (`error=TimeoutError`); the row is tried again |
 | | `event=reminder_abandoned` | given up on: `error=` is its class, `permanent=True` when the sender said so, `settled=False` when the row had moved and stays queued |
 | | `event=reminder_unsettled` | the message left and `mark_sent` failed, or was cut by a stop. This worker will only mark it; another one, or this one after a restart, would send it again |
 | | `event=reminder_settle_refused` | the row was moved while it was being sent; it stays queued for its new hour |
 | | `event=reminder_claim_expired` | the batch was slower than its claim: `left=` rows wait for the next one. Frequent: a smaller batch, or a longer lease |
 | | `event=reminder_refused` | ERROR — the store handed over a row with no tenant, one already terminal, or the same one twice (`reason=`); it was not sent |
-| | `event=reminder_on_sent_failed` | the message left and is settled, and your `on_sent` raised, or did not end within `hook_timeout_s` (`error=TimeoutError`): it may not be counted, nor the next occurrence armed |
+| | `event=reminder_on_sent_failed` | the message left and is settled, and your `on_sent` raised, or did not end within `hook_timeout_s` (`error=TimeoutError`): it may not be counted |
 | | `event=reminder_abandon_notice_row_failed` | the sender's own notice about an abandoned row raised, or did not end within `hook_timeout_s` |
 | | `event=reminder_abandon_notice_failed` | your `on_abandoned` raised for this tenant, or did not end within `hook_timeout_s` |
 | | `event=reminder_store_failed` | ERROR — the store failed on this row (`error=` is the class). The rows behind it go on, and it goes last from now on. The same `id=` in every pass is a row somebody must look at: nothing it needs written is written |

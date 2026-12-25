@@ -357,8 +357,8 @@ asyncio.run(main())
   reminder, a hook has `hook_timeout_s` seconds, and only a cancellation of the loop ends the loop.
 - **An hour has one form**: a `datetime` with no time zone, on the declared clock. `add` raises for any
   other; `clock.to_wall(instant)` makes one.
-- **A task goes on** when you `add` its next occurrence, from `on_sent` and from the sender's
-  `on_abandoned_row`.
+- **A task goes on by itself** when the worker is given `tasks=`: you `add` the first occurrence, and it
+  writes each next one, unless the task was cancelled meanwhile.
 - **One tenant per row.** `get` and `cancel` ask for the tenant, `add` refuses an id that belongs to
   another, and a channel registered for another tenant is never used.
 - **Rehearsal.** `rehearsal_tenants=` names the tenants nothing leaves for. Their rows end as

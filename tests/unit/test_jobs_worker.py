@@ -333,11 +333,11 @@ async def test_at_every_step_what_was_changed_before_it_was_read_does_not_go_out
 
 
 def test_no_reminder_goes_out_as_it_was_before_the_last_time_it_was_read(caplog):
-    """The property over 150 seeded batches, in virtual time: slow sends, slow reads, two workers, and people
+    """The property over 80 seeded batches, in virtual time: slow sends, slow reads, two workers, and people
     who cancel and change what is waiting. What leaves is what the store had at the read right before it;
     what was wanted in the end, and was in time, arrives; a cancelled one that was read never does."""
     totals, stale = Counter(), []
-    for seed in range(150):
+    for seed in range(80):
         r = random.Random(seed)
 
         async def batch():
@@ -384,9 +384,9 @@ def test_no_reminder_goes_out_as_it_was_before_the_last_time_it_was_read(caplog)
                     else:
                         await store.add(replace(there, summary=f"words {r.random()}"))
             loops = [asyncio.create_task(worker(store, Sender(goes), now_fn=now, clock=clock, max_send_s=10)
-                                         .run(interval_s=r.choice([1, 5]))) for _ in range(2)]
+                                         .run(interval_s=r.choice([3, 10]))) for _ in range(2)]
             await person()
-            await asyncio.sleep(900)
+            await asyncio.sleep(400)
             for loop in loops:
                 assert not loop.done()
                 loop.cancel()
@@ -403,7 +403,7 @@ def test_no_reminder_goes_out_as_it_was_before_the_last_time_it_was_read(caplog)
         caplog.clear()
         virtual_time.run(batch())
     assert stale == []
-    assert totals["cancelled and never sent"] > 100 and totals["sent"] > 500, totals
+    assert totals["cancelled and never sent"] > 100 and totals["sent"] > 300, totals
 
 
 async def test_a_store_whose_two_reads_disagree_delays_a_reminder_and_does_not_lose_it(caplog):

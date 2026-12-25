@@ -256,6 +256,12 @@ def is_next_occurrence(there: Reminder, new: Reminder) -> bool:
             and there.task_id == new.task_id and new.due_at > there.due_at)
 
 
+def _afresh(reminder: Reminder) -> None:
+    # Often a copy of the occurrence that has just ended, so its end is not taken from it.
+    reminder.sent, reminder.status, reminder.delivered_at = False, STATUS_PENDING, None
+    reminder.last_error, reminder.attempts, reminder.doubt_channel = "", 0, ""
+
+
 class OwnedByAnotherTenant(ValueError):
     """The id already names a row of another tenant. Nothing was written."""
 
@@ -301,6 +307,11 @@ class ReminderStore(Protocol):
     # a while first, or several workers spend all the attempts within seconds.
     async def bump_attempt(self, reminder_id: str, due_at: datetime) -> int: ...
     async def note_doubt(self, reminder_id: str, due_at: datetime, channel: str) -> bool: ...
+    # An occurrence of a repeating task has ended: the row becomes the NEXT one (pending, no attempts, no
+    # error, no doubt, no claim), if it is still there, of this tenant and task, and still at `after`, the hour
+    # that ended. ONE write, never a read and then a write: a task that is cancelled at that moment must not
+    # come back. `False`, and nothing is written, when it was cancelled or moved.
+    async def rearm(self, reminder: Reminder, after: datetime) -> bool: ...
     # The claim was not used: the row may be claimed again at once, and pays no attempt.
     async def release(self, reminder_id: str, due_at: datetime) -> bool: ...
     async def get(self, reminder_id: str, tenant_id: str) -> "Optional[Reminder]": ...
@@ -346,9 +357,7 @@ class InMemoryReminderStore:
     def _put(self, existing: "Optional[Reminder]", reminder: Reminder) -> None:
         wall_hour(reminder.due_at)
         if existing is not None and is_next_occurrence(existing, reminder):
-            # Often a copy of the occurrence that has just ended, so its end is not taken from it.
-            reminder.sent, reminder.status, reminder.delivered_at = False, STATUS_PENDING, None
-            reminder.last_error, reminder.attempts, reminder.doubt_channel = "", 0, ""
+            _afresh(reminder)
         # Scheduling again refreshes the hour and the text, never the end: a terminal row stays
         # terminal, and stays the SAME terminal.
         elif existing is not None and existing.sent:
@@ -415,6 +424,18 @@ class InMemoryReminderStore:
         if r is None or r.sent:
             return False
         r.doubt_channel = channel
+        return True
+
+    async def rearm(self, reminder: Reminder, after: datetime) -> bool:
+        if wall_hour(reminder.due_at) <= after:
+            raise ValueError("the next occurrence is later than the one that ended")
+        r = self._claimed(reminder.reminder_id, after)
+        if (r is None or r.tenant_id != reminder.tenant_id or r.task_id != reminder.task_id
+                or not r.kind == reminder.kind == KIND_SCHEDULED_TASK):
+            return False
+        _afresh(reminder)
+        self._by_id[reminder.reminder_id] = reminder
+        self._claims.pop(reminder.reminder_id, None)
         return True
 
     async def release(self, reminder_id: str, due_at: datetime) -> bool:
