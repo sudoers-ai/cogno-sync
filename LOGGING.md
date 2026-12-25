@@ -119,9 +119,9 @@ every log call and every `raise` of the package.
 | | `event=reminder_settle_refused` | the row was moved while it was being sent; it stays queued for its new hour |
 | | `event=reminder_claim_expired` | the batch was slower than its claim: `left=` rows wait for the next one. Frequent: a smaller batch, or a longer lease |
 | | `event=reminder_refused` | ERROR — the store handed over a row with no tenant, one already terminal, or the same one twice (`reason=`); it was not sent |
-| | `event=reminder_on_sent_failed` | the message left and is settled, and your `on_sent` raised: it may not be counted |
-| | `event=reminder_abandon_notice_row_failed` | the sender's own notice about an abandoned row raised |
-| | `event=reminder_abandon_notice_failed` | your `on_abandoned` raised for this tenant |
+| | `event=reminder_on_sent_failed` | the message left and is settled, and your `on_sent` raised, or did not end within `hook_timeout_s` (`error=TimeoutError`): it may not be counted, nor the next occurrence armed |
+| | `event=reminder_abandon_notice_row_failed` | the sender's own notice about an abandoned row raised, or did not end within `hook_timeout_s` |
+| | `event=reminder_abandon_notice_failed` | your `on_abandoned` raised for this tenant, or did not end within `hook_timeout_s` |
 | | `event=reminder_tick_failed` | ERROR — a whole pass raised; the loop goes on |
 | | `event=reminder_tick_hook_failed` | your `on_tick` raised; the loop goes on |
 | `cogno_sync.drain` | `event=drain_file_cleared` | a request file with no live writer was removed, and this process takes work again; carries the writer's `pid` (`-` when unreadable) and the file's `age_s` |

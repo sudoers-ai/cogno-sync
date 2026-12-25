@@ -23,8 +23,8 @@ Every other way is closed here, and each has a test:
   not eat the time of the write that keeps it from being sent again. Those behind it are not started.
 * *a store that fails right after a send*: this worker remembers the row, and settles it on the next
   claim without sending it.
-* *your code after a send*: the row is settled BEFORE ``on_sent`` runs, and an error there is only
-  logged.
+* *your code after a send*: the row is settled BEFORE ``on_sent`` runs, and an error there, or no answer
+  in ``hook_timeout_s``, is only logged.
 * *a store that repeats itself*: a row that is terminal, or appears twice in a batch, is skipped.
 """
 
@@ -67,6 +67,11 @@ class ReminderWorker:
       where a meter goes. A rehearsal is not a delivery.
     * ``on_abandoned(tenant_id, {error: how many})``, once per tenant and pass. Counts and classes only.
 
+    Those two, and the sender's ``on_abandoned_row``, have ``hook_timeout_s`` seconds each. One that
+    raises, or is cut, is logged and is not called again for that row; the rows behind it go on. What has
+    NO limit here is the store, so give your driver one, and the plain functions (``now_fn``,
+    ``rehearsal_tenants``, ``on_tick``), which must not block.
+
     ``rehearsal_tenants()`` names the tenants whose reminders must not leave: they are logged, and end as
     ``rehearsed``. It is read before anything is claimed, and when it raises nothing is sent.
     ``rehearse_except`` lists the kinds whose sender rehearses on its own.
@@ -91,7 +96,8 @@ class ReminderWorker:
                  on_abandoned: "Optional[Callable[[str, dict[str, int]], Awaitable[Any]]]" = None,
                  rehearsal_tenants: "Callable[[], Collection[str]]" = _nobody,
                  rehearse_except: "Collection[str]" = (), digest: "Optional[Digest]" = None,
-                 stop_grace_s: float = 5.0, settle_grace_s: float = 2.0, unsettled_memory: int = 1000,
+                 hook_timeout_s: float = 10.0, stop_grace_s: float = 5.0, settle_grace_s: float = 2.0,
+                 unsettled_memory: int = 1000,
                  unclaimed_store: bool = False, rehearsal_as_delivered: bool = False,
                  clock: "Callable[[], float]" = time.monotonic) -> None:
         self._store = store
@@ -103,6 +109,7 @@ class ReminderWorker:
         self._rehearsal_tenants = rehearsal_tenants
         self._rehearse_except = frozenset(rehearse_except)
         self._digest = digest
+        self._hook_s = seconds(hook_timeout_s, "hook_timeout_s")
         self._grace_s = seconds(stop_grace_s, "stop_grace_s", zero_ok=True)
         self._settle_s = seconds(settle_grace_s, "settle_grace_s", zero_ok=True)
         self._memory = count(unsettled_memory, "unsettled_memory", least=0)
@@ -277,7 +284,7 @@ class ReminderWorker:
         counted = False
         if self._on_sent is not None:
             try:
-                counted = bool(await apart(None, self._on_sent, r))
+                counted = bool(await apart(self._hook_s, self._on_sent, r))
             except Exception as exc:  # noqa: BLE001 — a meter is never why a person is told twice
                 log.warning("event=reminder_on_sent_failed id=%s error=%s", r.reminder_id,
                             type(exc).__name__)
@@ -310,7 +317,7 @@ class ReminderWorker:
         notify = getattr(self._sender, "on_abandoned_row", None)
         if notify is not None:
             try:
-                await apart(None, notify, r, out.reason)
+                await apart(self._hook_s, notify, r, out.reason)
             except Exception as exc:  # noqa: BLE001 — a notice is said once, and is never retried
                 log.warning("event=reminder_abandon_notice_row_failed id=%s error=%s", r.reminder_id,
                             type(exc).__name__)
@@ -320,7 +327,7 @@ class ReminderWorker:
             return
         for tenant_id in sorted(abandoned):
             try:
-                await apart(None, self._on_abandoned, tenant_id, dict(abandoned[tenant_id]))
+                await apart(self._hook_s, self._on_abandoned, tenant_id, dict(abandoned[tenant_id]))
             except Exception as exc:  # noqa: BLE001 — nor may it cost the tenants after it
                 log.warning("event=reminder_abandon_notice_failed tenant=%s error=%s", tenant_id,
                             type(exc).__name__)

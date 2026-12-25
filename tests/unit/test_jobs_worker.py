@@ -291,7 +291,8 @@ def test_an_option_asks_the_store_only_for_what_it_uses():
 @pytest.mark.parametrize("over", [
     {"max_send_s": None}, {"max_send_s": 0}, {"max_send_s": float("nan")},
     {"max_send_s": 120.0}, {"max_attempts": 0}, {"max_attempts": float("inf")}, {"max_attempts": None},
-    {"stop_grace_s": -1}, {"stop_grace_s": float("inf")}, {"settle_grace_s": -1}, {"settle_grace_s": None}, {"unsettled_memory": -1}, {"unsettled_memory": 1.5},
+    {"stop_grace_s": -1}, {"stop_grace_s": float("inf")}, {"settle_grace_s": -1}, {"settle_grace_s": None},
+    {"hook_timeout_s": 0}, {"hook_timeout_s": None}, {"hook_timeout_s": float("inf")}, {"unsettled_memory": -1}, {"unsettled_memory": 1.5},
 ], ids=lambda o: "-".join(f"{k}={v}" for k, v in o.items()))
 def test_a_number_that_would_mean_no_limit_is_refused(over):
     with pytest.raises(ValueError):
@@ -578,6 +579,43 @@ async def test_a_meter_that_fails_does_not_send_it_again(caplog):
     w = worker(store, sender, on_sent=on_sent)
     assert [await w.tick(), await w.tick()] == [1, 0] and sender.sent == ["r1"]
     assert "event=reminder_on_sent_failed id=r1 error=RuntimeError" in caplog.text and "ana-id" not in caplog.text
+
+
+@pytest.mark.parametrize("deaf", [False, True], ids=["hangs", "and ignores its cut"])
+@pytest.mark.parametrize("hook, line", [
+    ("on_sent", "event=reminder_on_sent_failed id=r1 error=TimeoutError"),
+    ("on_abandoned_row", "event=reminder_abandon_notice_row_failed id=r2 error=TimeoutError"),
+    ("on_abandoned", "event=reminder_abandon_notice_failed tenant=acme error=TimeoutError"),
+])
+async def test_a_hook_that_hangs_costs_its_own_reminder_and_not_the_queue(hook, line, deaf, caplog, monkeypatch):
+    monkeypatch.setattr(_calls, "CUT_S", 0.01)
+    bad, heard, over = SendOutcome(False, "transport", permanent=True), [], asyncio.Event()
+
+    async def hangs_once(*args):
+        first = args[0] if isinstance(args[0], str) else args[0].reminder_id
+        heard.append(first)
+        while first in ("r1", "r2", "acme") and not over.is_set():
+            try:
+                await over.wait()
+            except asyncio.CancelledError:
+                if not deaf:
+                    raise
+    rows = [row("r1"), row("r2"), row("r3"), row("r4", tenant="globex")]
+    store, sender = await filled(*rows), Sender(SendOutcome(True), bad, SendOutcome(True), bad)
+    hooks = {}
+    if hook == "on_abandoned_row":
+        sender.on_abandoned_row = hangs_once
+    else:
+        hooks[hook] = hangs_once
+    try:
+        assert await asyncio.wait_for(worker(store, sender, hook_timeout_s=0.02, **hooks).tick(), 5) == 2
+    finally:
+        over.set()
+    assert [(await status(store, r.reminder_id, r.tenant_id))[0] for r in rows] == \
+        ["delivered", "abandoned", "delivered", "abandoned"]
+    assert heard == {"on_sent": ["r1", "r3"], "on_abandoned_row": ["r2", "r4"],
+                     "on_abandoned": ["acme", "globex"]}[hook]
+    assert [r.getMessage() for r in caplog.records if "_failed" in r.getMessage()] == [line]
 
 
 async def test_a_row_that_is_terminal_repeated_or_nobodys_is_not_sent(caplog):
