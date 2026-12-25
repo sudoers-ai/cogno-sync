@@ -4,6 +4,17 @@
 
 > Status: **alpha** — extracted from a production host, with its suite.
 
+## What this library owns
+
+Two things, and the second is newer than the first:
+
+1. **Coordination between processes**: the four ports in the table below, a lock that fails
+   closed, a sliding window, and the skeleton of a background worker.
+2. **The life of one process**: a queue of scheduled jobs and the pass that drains it
+   (`cogno_sync.cron`).
+
+What a job does, which keys and limits apply, and what a person reads are yours.
+
 ## The problem this is for
 
 Everything here exists because **one process is not the deployment**. The in-process versions of
@@ -217,6 +228,37 @@ queued), session-scoped (released when the connection dies, including `kill -9`)
 id is a deterministic signed 64-bit integer, frozen by golden vectors so a restart recomputes the
 same id. `Heartbeat` writes a liveness file (under `$COGNO_WORKER_STATE_DIR`) for a status probe.
 The loop body and its supervisor are yours to write; this is only the lock and the beat.
+
+## Scheduled jobs
+
+`cogno_sync.cron` is a queue of jobs that become due at an instant, and the pass that drains it:
+
+```python
+from cogno_sync.cron import CronJob, CronWorker, InMemoryCronStore, UnknownCronAction
+
+async def handler(job: CronJob) -> bool:
+    if job.action != "REMIND":
+        raise UnknownCronAction(job.action)     # never return True for work you did not do
+    await remind(job.identity_id, job.payload)
+    return True
+
+store = InMemoryCronStore()                     # yours: a durable CronStore over your database
+await store.enqueue(CronJob("acme", "REMIND", next_run_at=time.time() + 60, interval_seconds=3600))
+worker = CronWorker(store, handler)
+while running:
+    await worker.tick()                         # acquires what is due, runs it, records the result
+    await asyncio.sleep(15)
+```
+
+- **How a job ends**: `True` → `COMPLETED`, and a recurring job is enqueued again; `False` or an
+  exception → `FAILED`; `UnknownCronAction` → `ORPHANED`, with a warning that names the action.
+  Neither of the last two is enqueued again.
+- **An interval is elapsed seconds, counted from the end of a run, and not a wall clock.** A daily job
+  drifts by the time its runs take, and after a daylight-saving change it runs an hour earlier or
+  later on the local clock. For "every day at 09:00 here", compute each `next_run_at` in that time
+  zone yourself.
+- **The durable store is yours**, behind the `CronStore` port. It must acquire atomically, and its
+  claims must expire: nothing here recovers a job whose process died while running it.
 
 ## Install
 

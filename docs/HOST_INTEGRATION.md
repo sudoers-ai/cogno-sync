@@ -112,7 +112,25 @@ brings to it:
   `refusal.new_episode` is once per episode of the key that refused, for the record or the alert.
   Two texts, not one: a contact refused by the tenant's ceiling may have sent a single message.
 
-## 7. What stays out of the library
+## 7. Scheduled jobs
+
+`cogno_sync.cron` decides when a job runs and how its end is recorded. What a host brings to it:
+
+- **A durable `CronStore`.** `acquire_due` marks the due rows `RUNNING` in the statement that reads
+  them (`FOR UPDATE SKIP LOCKED`), and it also takes a `RUNNING` row whose claim is older than a
+  lease you choose. Without the lease, a process killed in the middle of a job strands that job:
+  no retry and no sweep here will find it. The lease must be longer than your slowest job, or a
+  second worker runs it beside the first.
+- **A handler that says `True` only for work it did.** Raise `UnknownCronAction` for an action it
+  does not know. A job that must not run twice needs its own idempotency key: a lease that expired
+  is a second run.
+- **The loop.** One runner per deployment (`workers.singleton_lock`) or several over an atomic
+  store; both are correct. Catch and log inside the handler: a `FAILED` job is a status, not a line.
+- **The wall clock**, when you promise one. An interval is elapsed seconds, from the end of a run.
+- **A look at start-up for the jobs that must never stop.** The end of a run and the next one are two
+  writes; a process stopped between them leaves no next run. Enqueue one when there is none pending.
+
+## 8. What stays out of the library
 
 Rates, ceilings, route prefixes, key formats, the message shown to a refused caller, and any
 escalation (a retry, a queue, a human). The primitives answer *may this proceed* and *has this

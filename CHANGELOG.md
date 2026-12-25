@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `cron` — a queue of scheduled jobs and the pass that drains it: `CronJob`, the `CronStore` port,
+  `InMemoryCronStore` and `CronWorker`. A recurring job is enqueued again only after a success, and
+  `UnknownCronAction` ends a job the handler has no code for as `ORPHANED`, with a warning that
+  names the action (`event=cron_job_orphaned`). An interval is elapsed seconds from the end of a run,
+  never a wall clock. The durable store is the caller's; the port says what it must guarantee.
 - `asgi` — a bounded body read for an ASGI application, behind the `[fastapi]` extra:
   `read_bounded` reads a request body under a byte ceiling and an optional deadline and answers
   the refusal itself (`BODY_TOO_LARGE`, `BODY_TOO_SLOW`); `capped_body_route` is a route class that
