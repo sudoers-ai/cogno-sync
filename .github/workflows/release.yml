@@ -24,7 +24,31 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  test:
+    # Nothing is built or published until this passes. The ref must be the tag of the version in
+    # pyproject.toml, on a manual run too, and the suite must be green on that very commit.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: The tag is the version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml)
+          if [ -z "$version" ] || [ "$GITHUB_REF" != "refs/tags/v$version" ]; then
+            echo "::error::$GITHUB_REF is not the tag of version $version"
+            exit 1
+          fi
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Tests
+        run: pytest tests/unit -q
+
   build:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
