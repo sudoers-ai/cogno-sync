@@ -8,8 +8,12 @@
   applies the ceiling to every route of a router. A client that leaves mid-body is answered 408.
   The route class has no deadline of its own. `import cogno_sync` still works without FastAPI.
 - `sliding_window` — an exact sliding window over two keys, as one pure rule with two stores
-  (memory and Redis). A contended write is decided again under a per-instance lock; contention
-  **refuses** (`RateStoreContended`), a store error admits. Entries expire by their own horizon.
+  (memory and Redis). A contended write is decided again under a per-instance lock, and whoever
+  waited behind a Redis error receives that error instead of a timeout of its own. The Redis store
+  never decides on a failure: it **raises**, and the caller does. `RateStoreContended` is a delivery
+  to refuse; on any other error the caller says what an uncounted delivery is worth. An admitted
+  instant ahead of the one being decided counts, so two workers admit the limit and not one more.
+  Entries expire by their own horizon.
 
 ## 0.2.0 — 2026-12-10
 

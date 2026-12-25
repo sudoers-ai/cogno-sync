@@ -98,12 +98,16 @@ brings to it:
   people; leave a ceiling off (`RateLimits()`) until there is a number for it.
 - **The place of the call**: after de-duplication (a provider's re-delivery is the same
   delivery) and before anything that costs money.
-- **What a failure means.** `RedisRateStore` raises, and there are two cases. `RateStoreContended`
-  is not an outage: the store works and other deliveries on the same keys keep landing first, so
-  refuse this one. A store ERROR means nothing is being limited, and a brake on cost should never
-  be the reason a real message was dropped: catch, log it, admit. Catch the first before the
-  second. One store per process, shared: its lock is what keeps a burst from contending with
-  itself.
+- **What a failure means.** `RedisRateStore` raises and decides nothing; the decision is yours, and
+  there are two cases. `RateStoreContended` is not an outage: the store works and other deliveries
+  on the same keys keep landing first, so refuse this one. A store ERROR means nothing is being
+  limited, and a brake on cost should never be the reason a real message was dropped: catch, log
+  it, admit. Catch the first before the second. One store per process, shared: its lock is what
+  keeps a burst from contending with itself.
+- **How long a failure takes.** Set the Redis client's `socket_timeout` (older `redis` releases have
+  none by default): without one, a server that hangs holds the turn, and everybody behind it, for
+  as long as it hangs. With one, whoever was waiting receives the error of the delivery in front,
+  so a queue waits for one failure of the client, its retries included, and not for one each.
 - **What is said, and when.** `refusal.notify` is once per contact per episode;
   `refusal.new_episode` is once per episode of the key that refused, for the record or the alert.
   Two texts, not one: a contact refused by the tenant's ceiling may have sent a single message.

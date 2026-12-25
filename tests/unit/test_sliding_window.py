@@ -12,6 +12,7 @@ import asyncio
 import datetime as dt
 import inspect
 import json
+import traceback
 from dataclasses import replace
 
 import pytest
@@ -30,7 +31,7 @@ from cogno_sync.sliding_window import (
     replay,
 )
 
-CONTACT = RateLimits(per_minute=8, per_hour=60)
+CONTACT = RateLimits(per_minute=6, per_hour=40)
 OFF = RateLimits()
 
 
@@ -51,21 +52,21 @@ def test_a_zero_switches_a_window_off_and_no_limits_is_the_default():
 
 
 # ── the rule ─────────────────────────────────────────────────────────────────────────
-def test_eight_in_a_minute_pass_and_the_ninth_is_refused():
-    """Mutation: ``len(inside) >= limit`` → ``> limit`` in ``_binding_window`` lets the 9th by."""
-    assert [(t.sender, t.at, t.code, t.window) for t in _replay(_burst("ana", 9))] == [
-        ("ana", 8.0, RATE_LIMITED_CONTACT, "minute")]
+def test_six_in_a_minute_pass_and_the_seventh_is_refused():
+    """Mutation: ``len(inside) >= limit`` → ``> limit`` in ``_binding_window`` lets the 7th by."""
+    assert [(t.sender, t.at, t.code, t.window) for t in _replay(_burst("ana", 7))] == [
+        ("ana", 6.0, RATE_LIMITED_CONTACT, "minute")]
 
 
-def test_eight_pass_untouched():
-    """The other half of the pair above: 8 is the limit, not 7."""
-    assert _replay(_burst("ana", 8)) == []
+def test_six_pass_untouched():
+    """The other half of the pair above: 6 is the limit, not 5."""
+    assert _replay(_burst("ana", 6)) == []
 
 
 def test_the_minute_window_slides_exactly():
-    """``(t - 60, t]``: a delivery exactly 60 s after the oldest admitted one is admitted, one a
-    millisecond earlier is not."""
-    base = _burst("ana", 8)
+    """What counts is after ``t - 60``: a delivery exactly 60 s after the oldest admitted one is
+    admitted, one a millisecond earlier is not."""
+    base = _burst("ana", 6)
     assert [t.at for t in _replay(base + [("ana", 59.999)])] == [59.999]
     assert _replay(base + [("ana", 60.0)]) == []
 
@@ -74,12 +75,12 @@ def test_refused_deliveries_do_not_spend_the_budget():
     """Had the refusals counted, the window would stay full for as long as the bot kept sending,
     and no delivery would ever be admitted again."""
     trips = _replay(_burst("bot", 100, step=0.5) + [("bot", 60.0)])
-    assert len(trips) == 92 and 60.0 not in [t.at for t in trips]
+    assert len(trips) == 94 and 60.0 not in [t.at for t in trips]
 
 
 def test_the_hour_window_refuses_a_steady_rhythm_the_minute_one_allows():
-    trips = _replay(_burst("ana", 61, step=59.0))
-    assert [(t.at, t.window) for t in trips] == [(60 * 59.0, "hour")]
+    trips = _replay(_burst("ana", 41, step=59.0))
+    assert [(t.at, t.window) for t in trips] == [(40 * 59.0, "hour")]
 
 
 def test_when_both_windows_refuse_the_one_shut_LONGEST_is_reported():
@@ -92,18 +93,18 @@ def test_when_both_windows_refuse_the_one_shut_LONGEST_is_reported():
 
 def test_another_contact_of_the_same_tenant_is_not_affected():
     trips = _replay(_burst("ana", 30, step=0.2) + _burst("bob", 5, start=1.0))
-    assert ({t.sender for t in trips}, len(trips)) == ({"ana"}, 22)
+    assert ({t.sender for t in trips}, len(trips)) == ({"ana"}, 24)
 
 
 # ── episodes ─────────────────────────────────────────────────────────────────────────
 def test_one_notice_per_episode_and_the_episode_ends_when_the_window_empties():
     """A refusal after a slot drained but BEFORE the window emptied is the same episode; one
     after the window emptied is a new one, and it is told again."""
-    timeline = (_burst("ana", 10)                       # 8 admitted (0..7), refused at 8 and 9
+    timeline = (_burst("ana", 8)                        # 6 admitted (0..5), refused at 6 and 7
                 + [("ana", 60.5), ("ana", 60.6)]        # a slot drained: admitted, then full again
-                + _burst("ana", 9, start=200.0))        # empty since 120.5 → a new episode
+                + _burst("ana", 7, start=200.0))        # empty since 120.5 → a new episode
     assert [(t.at, t.new_episode, t.notify) for t in _replay(timeline)] == [
-        (8.0, True, True), (9.0, False, False), (60.6, False, False), (208.0, True, True)]
+        (6.0, True, True), (7.0, False, False), (60.6, False, False), (206.0, True, True)]
 
 
 def test_the_end_of_an_episode_reports_how_many_it_refused():
@@ -115,6 +116,20 @@ def test_the_end_of_an_episode_reports_how_many_it_refused():
     assert out.contact.episode.denied == 3
     out = evaluate(out.contact, out.tenant, 60.0, **limits)
     assert out.allowed and out.closed == ((RATE_LIMITED_CONTACT, 3),)
+
+
+def test_an_instant_AHEAD_of_this_one_counts_and_does_not_end_the_episode():
+    """Two workers read their clocks and then race to the state, so the earlier instant may land
+    last. What it finds ahead of itself was admitted all the same: it fills the window, and the
+    episode it belongs to is still open, so nobody is told twice."""
+    limits = {"contact_limits": RateLimits(per_minute=1), "tenant_limits": OFF}
+    first = evaluate(KeyState(), KeyState(), 10.1, **limits)
+    second = evaluate(first.contact, first.tenant, 10.2, **limits)
+    assert first.allowed and second.refusal.notify
+    late = evaluate(second.contact, second.tenant, 10.0, **limits)
+    assert not late.allowed and late.contact.admitted == (10.1,)
+    assert (late.refusal.new_episode, late.refusal.notify, late.closed) == (False, False, ())
+    assert late.contact.episode.denied == 2 and late.refusal.retry_after_s == pytest.approx(60.1)
 
 
 # ── the tenant's ceiling ─────────────────────────────────────────────────────────────
@@ -134,7 +149,7 @@ def test_the_tenant_ceiling_is_one_episode_and_tells_each_contact_once():
 
 
 def test_the_contacts_own_limit_is_decided_before_the_tenants():
-    trips = _replay(_burst("ana", 9), tenant_limits=RateLimits(per_minute=8))
+    trips = _replay(_burst("ana", 7), tenant_limits=RateLimits(per_minute=6))
     assert [t.code for t in trips] == [RATE_LIMITED_CONTACT]
 
 
@@ -152,16 +167,20 @@ def test_admission_is_all_or_nothing_over_the_two_keys():
 # ── the replay ───────────────────────────────────────────────────────────────────────
 def test_replay_takes_datetimes_and_puts_the_deliveries_in_time_order():
     t0 = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
-    rows = [("ana", t0 + dt.timedelta(seconds=i)) for i in range(9)]
-    assert [t.at for t in _replay(reversed(rows))] == [t0.timestamp() + 8]
+    rows = [("ana", t0 + dt.timedelta(seconds=i)) for i in range(7)]
+    assert [t.at for t in _replay(reversed(rows))] == [t0.timestamp() + 6]
 
 
 # ── the stores ───────────────────────────────────────────────────────────────────────
+async def _send(store, sender, at, *, tenant_limits=OFF):
+    return await store.evaluate(f"c:{sender}", "t:acme", at, contact_limits=CONTACT,
+                                tenant_limits=tenant_limits)
+
+
 async def _through(store, rows, *, tenant_limits=OFF):
     refused = []
     for sender, at in rows:
-        out = await store.evaluate(f"c:{sender}", "t:acme", at, contact_limits=CONTACT,
-                                   tenant_limits=tenant_limits)
+        out = await _send(store, sender, at, tenant_limits=tenant_limits)
         if not out.allowed:
             refused.append((sender, at, out.refusal.code, out.refusal.notify))
     return refused
@@ -177,7 +196,7 @@ def _mixed_timeline():
 
 
 async def test_the_in_memory_store_decides_what_the_replay_decides():
-    rows, tenant = _mixed_timeline(), RateLimits(per_minute=20)
+    rows, tenant = _mixed_timeline(), RateLimits(per_minute=18)
     got = await _through(InMemoryRateStore(), rows, tenant_limits=tenant)
     assert got == _tuples(_replay(rows, tenant_limits=tenant)) and got
 
@@ -227,6 +246,8 @@ class _FakePipeline:
         return False
 
     async def watch(self, *keys):
+        if self._r.hung:
+            await self._r.time_out()
         self._watched = {k: self._r.version.get(k, 0) for k in keys}
 
     async def get(self, key):
@@ -261,6 +282,9 @@ class _FakePipeline:
             self._r.version[op[1]] = self._r.version.get(op[1], 0) + 1
 
 
+TIMEOUT_S = 5.0
+
+
 class _FakeRedis:
     def __init__(self) -> None:
         self.kv: dict = {}
@@ -268,6 +292,15 @@ class _FakeRedis:
         self.version: dict = {}
         self.rivals: "list[tuple[str, float]]" = []
         self.broken = False
+        self.hung = False
+        self.waited = 0.0                            # seconds spent on timeouts, one after another
+
+    async def time_out(self):
+        """A hung server as its client sees it: the whole timeout goes by, and then it raises."""
+        from redis.exceptions import TimeoutError as RedisTimeout
+        await asyncio.sleep(0)                       # everybody else runs while this one waits
+        self.waited += TIMEOUT_S
+        raise RedisTimeout("Timeout reading from socket")
 
     def pipeline(self, transaction=True):
         if self.broken:
@@ -276,7 +309,7 @@ class _FakeRedis:
 
 
 async def test_the_redis_store_decides_what_the_replay_decides():
-    rows, tenant, r = _mixed_timeline(), RateLimits(per_minute=20), _FakeRedis()
+    rows, tenant, r = _mixed_timeline(), RateLimits(per_minute=18), _FakeRedis()
     got = await _through(RedisRateStore(r), rows, tenant_limits=tenant)
     assert got == _tuples(_replay(rows, tenant_limits=tenant)) and got
 
@@ -286,7 +319,7 @@ async def test_the_redis_keyspace_is_bounded_and_holds_only_what_was_admitted():
     await _through(RedisRateStore(r), _burst("ana", 12))
     assert set(r.kv) == {"cogno:inrate:c:ana"}       # nothing for a tenant with no ceiling
     assert r.ttl == {"cogno:inrate:c:ana": 3601}     # the longest window + 1 s
-    assert len(json.loads(r.kv["cogno:inrate:c:ana"])["a"]) == 8
+    assert len(json.loads(r.kv["cogno:inrate:c:ana"])["a"]) == 6
 
 
 async def test_a_state_that_became_empty_is_deleted():
@@ -296,32 +329,93 @@ async def test_a_state_that_became_empty_is_deleted():
     assert set(r.kv) == {"cogno:inrate:c:ana"}
 
 
-@pytest.mark.parametrize("already,refused", [(5, False), (6, True)])
-async def test_a_contended_write_is_decided_AGAIN(already, refused):
+@pytest.mark.parametrize("landed", [[6.1, 6.2], [7.1, 7.2]], ids=["before_it", "ahead_of_it"])
+@pytest.mark.parametrize("already,refused", [(3, False), (4, True)])
+async def test_a_contended_write_is_decided_AGAIN(already, refused, landed):
     """Two workers on one contact at once: the loser re-reads, so the limit holds across workers
     instead of admitting one per worker. The other worker's writes ADMIT a delivery each, so a
-    store that kept its first reading would let a ninth through."""
+    store that kept its first reading would let a seventh through; so would one that looked only
+    at the instants before its own."""
     r = _FakeRedis()
     store = RedisRateStore(r)
     await _through(store, _burst("ana", already))
-    r.rivals = [("cogno:inrate:c:ana", 6.1), ("cogno:inrate:c:ana", 6.2)]
+    r.rivals = [("cogno:inrate:c:ana", at) for at in landed]
     assert bool(await _through(store, [("ana", 7.0)])) is refused
     stored = json.loads(r.kv["cogno:inrate:c:ana"])["a"]
-    assert r.rivals == [] and stored[already:already + 2] == [6.1, 6.2] and len(stored) == 8
+    assert r.rivals == [] and stored[already:already + 2] == landed and len(stored) == 6
+
+
+async def test_two_stores_on_one_redis_admit_the_limit_and_NOT_one_more():
+    """One slot left, two workers. Both read their clocks, then race: the later instant lands
+    first, and the earlier one loses the write and decides again. Mutation: count only up to
+    ``now`` in ``_binding_window`` and it does not see what beat it, so seven are admitted."""
+    r = _FakeRedis()
+    one, two = RedisRateStore(r), RedisRateStore(r)
+    await _through(one, _burst("ana", 5))
+    first, last = await asyncio.gather(_send(two, "ana", 10.1), _send(one, "ana", 10.0))
+    assert (first.allowed, last.allowed) == (True, False)
+    assert json.loads(r.kv["cogno:inrate:c:ana"])["a"] == [0.0, 1.0, 2.0, 3.0, 4.0, 10.1]
 
 
 async def test_a_burst_in_ONE_process_is_counted_and_never_contended():
-    """Fifty at once on one contact, all in flight together: eight pass, the rest are refused by
+    """Fifty at once on one contact, all in flight together: six pass, the rest are refused by
     the rule. Without turns inside the process they would beat each other to every write, and the
     caller would be left with a contention error where there was an answer."""
     r = _FakeRedis()
     store = RedisRateStore(r)
     outs = await asyncio.gather(
-        *(store.evaluate("c:ana", "t:acme", 1.0 + i / 100, contact_limits=CONTACT,
-                         tenant_limits=OFF) for i in range(50)), return_exceptions=True)
+        *(_send(store, "ana", 1.0 + i / 100) for i in range(50)), return_exceptions=True)
     assert [o for o in outs if isinstance(o, BaseException)] == []
-    assert sum(o.allowed for o in outs) == 8
-    assert len(json.loads(r.kv["cogno:inrate:c:ana"])["a"]) == 8
+    assert sum(o.allowed for o in outs) == 6
+    assert len(json.loads(r.kv["cogno:inrate:c:ana"])["a"]) == 6
+
+
+async def test_whoever_queued_behind_a_HUNG_store_waits_ONE_timeout_and_not_one_each():
+    """Twenty deliveries at once and a Redis that hangs. Taking turns must not turn one timeout
+    into twenty in a row: the one in front waits it out, and the rest receive what it received."""
+    from redis.exceptions import TimeoutError as RedisTimeout
+    r = _FakeRedis()
+    r.hung = True
+    store = RedisRateStore(r)
+
+    async def fails(i):
+        with pytest.raises(RedisTimeout) as said:
+            await _send(store, f"contact-{i}", 1.0)
+        return said.value, r.waited, len(traceback.extract_tb(said.value.__traceback__))
+
+    got = await asyncio.wait_for(asyncio.gather(*(fails(i) for i in range(20))), 5)
+    assert {waited for _, waited, _ in got} == {TIMEOUT_S}
+    assert all(error is got[0][0] for error, _, _ in got)
+    assert max(depth for _, _, depth in got) == got[0][2]     # a traceback of its own, not all 20
+    await fails(20)                                  # who arrives AFTER it asks the store again
+    assert r.waited == 2 * TIMEOUT_S
+
+
+async def test_a_store_that_failed_answers_again_when_redis_does():
+    """The turn is given back on the way out of an error: one bad minute of Redis must not leave
+    every later delivery waiting for a turn nobody holds."""
+    r = _FakeRedis()
+    store = RedisRateStore(r)
+    r.broken = True
+    with pytest.raises(ConnectionError):
+        await _send(store, "ana", 0.0)
+    r.broken = False
+    assert (await asyncio.wait_for(_send(store, "ana", 1.0), 5)).allowed
+
+
+async def test_only_an_ERROR_of_the_store_is_shared_with_who_waited():
+    """Contention is about the keys of ONE delivery, and a caller that gave up says nothing about
+    the store: whoever was behind either of them gets its own answer."""
+    r = _FakeRedis()
+    r.rivals = [("cogno:inrate:c:ana", 0.5)]
+    store = RedisRateStore(r, max_attempts=1)
+    ana, bob = await asyncio.gather(_send(store, "ana", 1.0), _send(store, "bob", 1.0),
+                                    return_exceptions=True)
+    assert isinstance(ana, RateStoreContended) and bob.allowed
+    left, behind = (asyncio.create_task(_send(store, who, 2.0)) for who in ("ana", "bob"))
+    await asyncio.sleep(0)                           # one holds the turn, the other waits for it
+    left.cancel()
+    assert (await asyncio.wait_for(behind, 5)).allowed and left.cancelled()
 
 
 async def test_the_redis_store_RAISES_and_the_caller_decides():

@@ -164,11 +164,12 @@ if not out.allowed:
 - **The rule is one pure function**, `evaluate`, and `replay` runs it over a recorded history of
   `(sender, instant)` pairs: size the limits from real traffic, with the code that will apply
   them, before you turn them on.
-- **`RedisRateStore` raises**, and its two failures ask for opposite answers. `RateStoreContended`
-  means the store is up and other workers keep landing on the same keys first: **refuse** that
-  delivery. A Redis error means nothing is being counted: for a cost guard, catch it, log it, and
-  **admit**. Build one store per process and share it: its own deliveries take turns, so a burst
-  in one process is counted and not contended.
+- **`RedisRateStore` raises, and you decide**: on a failure it admits nothing and refuses nothing.
+  `RateStoreContended` means the store is up and other workers keep landing on the same keys
+  first: **refuse** that delivery. Any other error means nothing is being counted: for a cost
+  guard, catch it, log it, and **admit**. Build one store per process and share it: its own
+  deliveries take turns, so a burst in one process is counted and not contended, and a Redis that
+  hangs costs the whole queue one timeout of your client, not one per delivery.
 
 ## A lock that fails CLOSED
 

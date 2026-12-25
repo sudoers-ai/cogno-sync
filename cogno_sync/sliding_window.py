@@ -8,10 +8,12 @@ The two are not interchangeable. A bucket with ``burst=10, rate=10/min`` lets 10
 and then one every 6 s, about 610 an hour, which is not "10 a minute" to whoever counted a
 history to choose the number.
 
-**The rule.** A delivery at ``t`` is refused when ``limit`` deliveries were already ADMITTED in
-``(t - width, t]``, for any configured window. A refused delivery does **not** spend the budget:
-if it did, a bot that keeps sending would keep the window full forever, and the brake would turn
-into a ban. Admission is all-or-nothing over the two keys.
+**The rule.** A delivery at ``t`` is refused when ``limit`` deliveries were already ADMITTED after
+``t - width``, for any configured window. An admitted instant AHEAD of ``t`` counts like any other:
+two workers read their clocks and then race to the store, so the earlier instant may land last. A
+refused delivery does **not** spend the budget: if it did, a bot that keeps sending would keep the
+window full forever, and the brake would turn into a ban. Admission is all-or-nothing over the two
+keys.
 
 **One definition, three readers.** :func:`evaluate` is the whole decision and it is PURE: the
 instant is an argument, never a clock read. :class:`InMemoryRateStore`, :class:`RedisRateStore`
@@ -27,11 +29,11 @@ automations amplify each other.
 
 **What is yours:** the limits, the two keys, the clock, what a refused contact reads, and what
 happens when a store cannot answer. Unlike the adapters that fail open by themselves,
-:class:`RedisRateStore` RAISES, and the two things it raises ask for opposite answers.
-:class:`RateStoreContended` means the store is up and other deliveries on the same keys keep
-landing first, which is what a flood looks like: REFUSE that delivery. Any other error means
-nothing is being counted, and only the caller knows whether an uncounted delivery should pass.
-For a cost guard it should: catch, log, admit.
+:class:`RedisRateStore` admits nothing and refuses nothing on a failure: it RAISES, and the CALLER
+decides. The two things it raises ask for opposite answers. :class:`RateStoreContended` means the
+store is up and other deliveries on the same keys keep landing first, which is what a flood looks
+like: REFUSE that delivery. Any other error means nothing is being counted, and only the caller
+knows whether an uncounted delivery should pass. For a cost guard it should: catch, log, admit.
 """
 
 from __future__ import annotations
@@ -98,7 +100,7 @@ class Episode:
 class KeyState:
     """Everything the rule needs to know about one key (a contact, or a tenant).
 
-    ``admitted`` holds the ADMITTED instants inside the horizon, ascending. Refusals are never
+    ``admitted`` holds the ADMITTED instants inside the horizon, as they landed. Refusals are never
     stored, which also bounds the list by the largest limit. ``told_tenant_episode`` is used on
     a CONTACT key only: the ``opened_at`` of the tenant episode this contact was already told
     about, so each contact is told once per tenant episode without the tenant key having to
@@ -177,7 +179,7 @@ def _binding_window(admitted: "Sequence[float]", now: float,
     stays shut longest, since admission needs every window open."""
     worst: "Optional[tuple[str, float, int, float]]" = None
     for name, width, limit in limits.windows():
-        inside = sorted(t for t in admitted if now - width < t <= now)
+        inside = sorted(t for t in admitted if t > now - width)
         if len(inside) >= limit:
             # Admission needs at most limit-1 inside; the (n-limit+1)-th oldest must leave.
             retry = max(0.0, inside[len(inside) - limit] + width - now)
@@ -193,7 +195,7 @@ def _settle(state: KeyState, now: float, limits: RateLimits) -> "tuple[KeyState,
     admitted = tuple(t for t in state.admitted if t > now - horizon) if horizon else ()
     episode: Optional[Episode] = state.episode
     closed: Optional[int] = None
-    if episode is not None and not any(now - episode.width < t <= now for t in admitted):
+    if episode is not None and not any(t > now - episode.width for t in admitted):
         closed = episode.denied
         episode = None
     return replace(state, admitted=admitted, episode=episode), closed
@@ -366,7 +368,9 @@ class RedisRateStore(_RedisAdapter):
 
     The deliveries of ONE process take turns on an ``asyncio.Lock``, so a burst never contends
     with itself and the retries are left for what they are for, another worker. Build one store
-    per process and share it.
+    per process and share it. When Redis fails, everybody already waiting for a turn receives that
+    same error instead of asking again: a hung Redis costs a queue one timeout, not one each. How
+    long that is belongs to the client (its ``socket_timeout`` and its retries).
 
     ``now`` comes from the caller, so the workers' clocks must agree to within what the windows
     can bear. On a Redis Cluster both keys must hash to one slot (a ``{hash tag}`` in each).
@@ -380,13 +384,17 @@ class RedisRateStore(_RedisAdapter):
         super().__init__(client, url=url, key_prefix=key_prefix)
         self._attempts = max(1, max_attempts)
         self._lock = asyncio.Lock()
+        self._failure: Optional[Exception] = None   # the last error of the store, never contention
 
     async def evaluate(self, contact_key: str, tenant_key: str, now: float, *,
                        contact_limits: RateLimits, tenant_limits: RateLimits) -> Outcome:
         from redis.exceptions import WatchError     # lazy: the [redis] extra
         ck, tk = self._key(contact_key), self._key(tenant_key)
         ttl = int(math.ceil(_horizon(contact_limits, tenant_limits))) + 1
+        before = self._failure
         async with self._lock:
+            if self._failure is not None and self._failure is not before:
+                raise self._failure.with_traceback(None)    # it failed while this one waited
             for _ in range(self._attempts):
                 try:
                     async with self._conn().pipeline(transaction=True) as pipe:
@@ -401,6 +409,9 @@ class RedisRateStore(_RedisAdapter):
                         return out
                 except WatchError:
                     continue
+                except Exception as exc:
+                    self._failure = exc
+                    raise
         raise RateStoreContended(f"no decision landed after {self._attempts} attempts")
 
     @staticmethod
