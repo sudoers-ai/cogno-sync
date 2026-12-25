@@ -12,6 +12,7 @@ import subprocess
 import sys
 import textwrap
 from collections import Counter
+from dataclasses import fields, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -234,6 +235,262 @@ async def test_only_true_says_permanent_settled_or_rehearsed():
     assert (await status(store))[0] == "pending"
 
 
+# ── cancelled or changed while it waits its turn ─────────────────────────────────────────
+
+class Waits(InMemoryReminderStore):
+    """Hands out copies, as a database does; ``get`` takes ``turns`` of the loop and READS at the middle one."""
+
+    turns = 4
+    read = None
+
+    async def due(self, now):
+        return [replace(r) for r in await super().due(now)]
+
+    async def get(self, reminder_id, tenant_id):
+        for _ in range(self.turns // 2):
+            await asyncio.sleep(0)
+        found = await super().get(reminder_id, tenant_id)
+        if self.read is not None:
+            self.read(reminder_id, found)
+        found = found and replace(found)
+        for _ in range(self.turns // 2):
+            await asyncio.sleep(0)
+        return found
+
+
+KEPT_BY_THE_WORKER = {"sent", "status", "attempts", "delivered_at", "last_error", "doubt_channel"}
+
+
+def asked(r):
+    """What a person asked for with this row: said here again, and not read from the module under test."""
+    return tuple(getattr(r, f.name) for f in fields(Reminder) if f.name not in KEPT_BY_THE_WORKER)
+
+
+#: Everything a person can do to a pending reminder, as the row that is there afterwards (None: cancelled).
+ACTS = {
+    "cancelled": lambda r: None,
+    "moved": lambda r: replace(r, due_at=r.due_at + timedelta(minutes=7)),
+    "moved back": lambda r: replace(r, due_at=r.due_at - timedelta(minutes=7)),
+    **{f.name: (lambda r, name=f.name: replace(r, **{name: "other" if name != "start_at" and name != "media_at"
+                                                     else NOON})) for f in fields(Reminder)
+       if f.name not in KEPT_BY_THE_WORKER | {"reminder_id", "tenant_id", "due_at"}},
+}
+
+
+@pytest.mark.parametrize("act", ACTS)
+async def test_at_every_step_what_was_changed_before_it_was_read_does_not_go_out(act, caplog):
+    """One row, two before it, and the act of the person after 0, 1, 2, … turns of the loop. If it lands
+    before the read, the row as it was is NEVER sent; and what it became is, at its hour, once."""
+    caplog.set_level(logging.INFO)
+    before = after = 0
+    for turn in range(80):
+        store, out, reads, acted = Waits(), [], [], []
+        store.read = lambda rid, found: rid == "x" and reads.append(asked(found) if found else None)
+        await filled(row("a"), row("b"), row("x"), store=store)
+        old = store._by_id["x"]
+        new = ACTS[act](old)
+
+        async def goes(reminder):
+            out.append(asked(reminder))
+            await asyncio.sleep(0)
+            return SendOutcome(True)
+
+        async def person():
+            for _ in range(turn):
+                await asyncio.sleep(0)
+            acted.append((len(reads), store._by_id["x"].sent))
+            if new is None:
+                await store.cancel("x", "acme")
+            elif not acted[0][1]:
+                await store.add(replace(new))
+        w = worker(store, Sender(goes))
+        doing = asyncio.create_task(person())
+        await w.tick()
+        await doing
+        sent = [o for o in out if o[0] == "x"]
+        reads_before, was_over = acted[0]
+        if was_over:
+            assert sent == [asked(old)]
+            continue
+        if reads_before == 0:
+            before += 1
+            assert asked(old) not in sent, turn
+            why = "cancelled" if new is None else "moved" if act.startswith("moved") else "changed"
+            assert f"event=reminder_withdrawn id=x tenant=acme reason={why}" in caplog.text
+        else:
+            after += 1
+            assert sent == [asked(old)], "it was already on its way"
+        for later in (1, 8, 16):
+            await w.tick(NOON + timedelta(minutes=later))
+        sent = [o for o in out if o[0] == "x"]
+        if reads_before == 0:
+            assert sent == ([] if new is None else [asked(new)]), turn
+        elif act.startswith("moved"):
+            assert sent == [asked(old), asked(new)], "a new hour is a new message"
+        else:
+            assert sent == [asked(old)], "a change that came too late sends nothing more"
+    assert before > 5 and after > 3, (before, after)
+
+
+def test_no_reminder_goes_out_as_it_was_before_the_last_time_it_was_read(caplog):
+    """The property over 150 seeded batches, in virtual time: slow sends, slow reads, two workers, and people
+    who cancel and change what is waiting. What leaves is what the store had at the read right before it;
+    what was wanted in the end, and was in time, arrives; a cancelled one that was read never does."""
+    totals, stale = Counter(), []
+    for seed in range(150):
+        r = random.Random(seed)
+
+        async def batch():
+            clock = asyncio.get_running_loop().time
+            store = Waits(lease_s=120, clock=clock)
+            store.turns = 0
+            last_read, sent, touched = {}, {}, {}
+
+            def read(rid, found):
+                last_read[rid] = found and asked(found)
+
+            async def slowly(reminder_id, tenant_id):
+                await asyncio.sleep(r.choice([0, 0.01, 3]))
+                found = await Waits.get(store, reminder_id, tenant_id)
+                await asyncio.sleep(r.choice([0, 0.01]))
+                return found
+            store.read, store.get = read, slowly
+
+            async def goes(reminder):
+                if asked(reminder) != last_read.get(reminder.reminder_id):
+                    stale.append((seed, reminder.reminder_id))      # and not raised: the worker would catch it
+                sent.setdefault(reminder.reminder_id, []).append((clock(), asked(reminder)))
+                await asyncio.sleep(r.uniform(0, 9))
+                return SendOutcome(True)
+
+            def now():
+                return NOON + timedelta(seconds=clock())
+            ids = [f"r{i}" for i in range(r.randint(3, 15))]
+            await filled(*[row(i, due=NOON + timedelta(seconds=r.uniform(0, 60))) for i in ids], store=store)
+
+            async def person():
+                while clock() < 200:
+                    await asyncio.sleep(r.choice([0, 0.01, r.uniform(0, 12)]))
+                    rid = r.choice(ids)
+                    there = store._by_id.get(rid)
+                    if there is None or there.sent:
+                        continue
+                    touched.setdefault(rid, []).append(clock())
+                    how = r.random()
+                    if how < 0.4:
+                        await store.cancel(rid, "acme")
+                    elif how < 0.7:
+                        await store.add(replace(there, due_at=now() + timedelta(seconds=r.uniform(-5, 60))))
+                    else:
+                        await store.add(replace(there, summary=f"words {r.random()}"))
+            loops = [asyncio.create_task(worker(store, Sender(goes), now_fn=now, clock=clock, max_send_s=10)
+                                         .run(interval_s=r.choice([1, 5]))) for _ in range(2)]
+            await person()
+            await asyncio.sleep(900)
+            for loop in loops:
+                assert not loop.done()
+                loop.cancel()
+            for rid in ids:
+                there, went = store._by_id.get(rid), sent.get(rid, [])
+                totals["sent"] += len(went)
+                if there is not None:
+                    assert there.sent and went, (seed, rid, "lost")
+                    late = touched.get(rid) and touched[rid][-1] >= went[-1][0]
+                    assert late or went[-1][1] == asked(there), (seed, rid)
+                else:
+                    totals["cancelled"] += 1
+                    totals["cancelled and never sent"] += not went
+        caplog.clear()
+        virtual_time.run(batch())
+    assert stale == []
+    assert totals["cancelled and never sent"] > 100 and totals["sent"] > 500, totals
+
+
+async def test_a_store_whose_two_reads_disagree_delays_a_reminder_and_does_not_lose_it(caplog):
+    """``due`` leaves a column out and ``get`` reads it, so every row looks changed. What ``get`` answers twice
+    was changed by nobody, and goes out."""
+    caplog.set_level(logging.INFO)
+
+    class Half(InMemoryReminderStore):
+        async def due(self, now):
+            return [replace(r, location="") for r in await super().due(now)]
+    store, sender = await filled(row(location="the garden"), store=Half()), Sender()
+    w = worker(store, sender)
+    assert [await w.tick(), await w.tick(), await w.tick()] == [0, 1, 0] and sender.sent == ["r1"]
+    assert caplog.text.count("event=reminder_withdrawn id=r1 tenant=acme reason=changed") == 1
+
+
+async def test_a_store_that_goes_on_handing_out_the_old_hour_sends_nothing_early(caplog):
+    """``due`` reads a copy that is behind, and ``get`` the row that was moved. However often it is asked, the
+    message does not go out before the hour that is there now."""
+    caplog.set_level(logging.INFO)
+
+    class Behind(InMemoryReminderStore):
+        async def due(self, now):
+            return [row()] if now < NOON + timedelta(hours=2) else await super().due(now)
+    store, sender = await filled(row(due=NOON + timedelta(hours=2)), store=Behind()), Sender()
+    w = worker(store, sender)
+    assert [await w.tick() for _ in range(4)] == [0] * 4 and sender.sent == []
+    assert caplog.text.count("reason=moved") == 4
+    assert await w.tick(NOON + timedelta(hours=2)) == 1
+
+
+async def test_a_row_that_ended_while_it_waited_is_not_sent_again(caplog):
+    """The settle of another worker, late, or a person who marked it by hand."""
+    caplog.set_level(logging.INFO)
+    store = await filled(row("a"), row("b"), row("c"), store=Waits())
+
+    async def ends_the_others(reminder):
+        await store.mark_sent("b", NOON)
+        await store.mark_abandoned("c", NOON, "other")
+        return SendOutcome(True)
+    sender = Sender(ends_the_others)
+    assert await worker(store, sender).tick() == 1 and sender.sent == ["a"]
+    assert caplog.text.count("reason=ended") == 2 and (await status(store, "c"))[0] == "abandoned"
+
+
+async def test_a_claim_that_may_be_anothers_by_now_is_not_released():
+    clock, released = Clock(), []
+
+    class Late(InMemoryReminderStore):
+        async def get(self, *args):
+            clock.t += 121
+            return replace(await super().get(*args), summary="new words")
+
+        async def release(self, *args):
+            released.append(args)
+    store, sender = await filled(store=Late(clock=clock)), Sender()
+    assert await worker(store, sender, clock=clock).tick() == 0 and sender.sent == released == []
+
+
+async def test_a_read_that_answers_with_another_row_sends_nothing():
+    class Wrong(InMemoryReminderStore):
+        async def get(self, *args):
+            return row(tenant="globex")
+    store, sender = await filled(store=Wrong()), Sender()
+    with pytest.raises(LookupError):
+        await worker(store, sender).tick()
+    assert sender.sent == []
+
+
+async def test_a_stop_that_comes_during_the_read_starts_no_send():
+    reading = asyncio.Event()
+
+    class Slowly(InMemoryReminderStore):
+        async def get(self, *args):
+            reading.set()
+            await asyncio.sleep(0.01)
+            return await super().get(*args)
+    store, sender = await filled(store=Slowly()), Sender()
+    task = asyncio.create_task(worker(store, sender).tick())
+    await asyncio.wait_for(reading.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.02)
+    assert sender.sent == []
+
+
 # ── told twice: two workers ──────────────────────────────────────────────────────────────
 
 async def test_two_workers_at_the_same_time_send_each_row_once():
@@ -272,8 +529,8 @@ async def test_a_store_that_does_not_claim_is_refused_and_the_option_shows_why()
     assert senders[0].sent == senders[1].sent == ["r1"], "sent twice: this is what the option accepts"
 
 
-@pytest.mark.parametrize("missing", ["mark_abandoned", "note_doubt", "mark_rehearsed"])
-def test_a_store_that_cannot_say_how_a_row_ended_is_refused(missing):
+@pytest.mark.parametrize("missing", ["mark_abandoned", "note_doubt", "mark_rehearsed", "get", "release"])
+def test_a_store_that_cannot_say_how_a_row_ended_or_stands_is_refused(missing):
     store = InMemoryReminderStore()
     setattr(store, missing, None)
     with pytest.raises(TypeError, match=f"has no {missing}"):
@@ -284,7 +541,7 @@ def test_an_option_asks_the_store_only_for_what_it_uses():
     store = InMemoryReminderStore()
     store.mark_rehearsed = None
     worker(store, Sender(), rehearsal_as_delivered=True)
-    store.note_doubt = None
+    store.note_doubt = store.release = None
     worker(store, Sender(), rehearsal_as_delivered=True, unclaimed_store=True)
     store.mark_abandoned = None
     with pytest.raises(TypeError, match="has no mark_abandoned"):
@@ -688,6 +945,9 @@ async def test_a_row_that_is_terminal_repeated_or_nobodys_is_not_sent(caplog):
     class Repeats(InMemoryReminderStore):
         async def due(self, now):
             return [row("a"), row("a"), row("b", status="delivered"), row("c", tenant=""), row("a", tenant="globex")]
+
+        async def get(self, reminder_id, tenant_id):
+            return row(reminder_id, tenant=tenant_id)
     sender = Sender()
     await worker(Repeats(), sender).tick()
     assert sender.sent == ["a", "a"], "the same id in two tenants is two rows"
@@ -1010,8 +1270,12 @@ SHARED = textwrap.dedent('''
             return [Reminder(i, tenant, NOON, "ana-id", "hi") for i, tenant in rows]
         async def mark_sent(self, rid, due_at):
             return self.c.execute("UPDATE r SET sent = 1 WHERE id = ?", (rid,)).rowcount > 0
+        async def get(self, rid, tenant):
+            found = self.c.execute("SELECT sent FROM r WHERE id = ? AND tenant = ?", (rid, tenant)).fetchone()
+            return found and Reminder(rid, tenant, NOON, "ana-id", "hi", sent=bool(found[0]))
         async def bump_attempt(self, rid, due_at): return 1
         async def note_doubt(self, *a): return True
+        async def release(self, *a): return True
         async def mark_abandoned(self, *a): return True
         async def mark_rehearsed(self, *a): return True
 

@@ -214,6 +214,12 @@ brings to it:
   `lease_s` says for how long; the worker refuses a store without it. Every settle (`mark_sent`,
   `mark_abandoned`, `mark_rehearsed`, `bump_attempt`, `note_doubt`) compares `due_at`, so a row that was
   moved while it was being sent keeps its new hour.
+- **A `get` that reads what is there now.** The worker asks it right before EACH send, by id and tenant, and
+  that answer is why a reminder that was cancelled or changed while the batch ran does not go out. It reads
+  the primary, never a replica that may be behind or a cache, and fills the same fields as `due`. When the
+  text or the recipient changed, the worker calls `release(reminder_id, due_at)`: the claim ends, no attempt
+  is spent, and the next `due` hands out the row as it is now. A row that `add` moves to another hour is not
+  claimed any more: clear the stamp in that write.
 - **An `add` that never changes the tenant of a row.** An id that exists and belongs to another tenant is
   an ERROR (`OwnedByAnotherTenant`), and nothing is written:
   `ON CONFLICT (reminder_id) DO UPDATE SET … WHERE reminders.tenant_id = EXCLUDED.tenant_id`. When no row
@@ -258,6 +264,20 @@ this is the order: the first two change nothing in the store.
   never answers stops every reminder. The worker says so at ERROR each time twice the `lease_s` has passed
   (`event=worker_pass_stuck`), and the heartbeat of the process claims no health until the pass ends:
   alert on both.
+
+### When somebody cancels or changes a reminder that is due
+
+Each row is read again right before its send. An act that lands BEFORE that read is obeyed, however long the
+row had been claimed (`event=reminder_withdrawn`). One that lands after it comes too late, because the
+message is on its way; that window is the send itself, up to `max_send_s`:
+
+| During the send, somebody | The person receives | And then |
+| --- | --- | --- |
+| cancels it | the message | nothing: there is no row to settle |
+| moves it to another hour | the message | the message again, at the new hour |
+| changes the text or the recipient, same hour | the message as it was | nothing: the row ends as delivered, and the new text does not go out |
+
+So answer "cancelled" when `cancel` said `True`, and do not promise that nothing arrives in that minute.
 
 ### The five ways a message may still arrive twice
 

@@ -1,4 +1,12 @@
-"""The pass that sends what is due: claim, send, settle.
+"""The pass that sends what is due: claim, read again, send, settle.
+
+**What was cancelled or changed is not sent.** The rows of a batch go out one by one, and a person may act on
+one of them while it waits its turn. So each row is read again right before its send, and leaves only if it
+is still there, has not ended and is as it was claimed (:func:`~cogno_sync.jobs.reminders.asked_for`). One
+that was cancelled is over; one that was moved waits for its new hour; one whose text or recipient changed
+goes out at the next claim, as it is now. What comes AFTER that read cannot be seen, because the message is
+already on its way: it arrives as it was, a cancellation leaves nothing to settle, a new hour is kept and
+sends it again at that hour, and a new text for the same hour does not go out.
 
 **A reminder may still arrive twice, in five ways.** Sending and settling are two steps in two systems,
 so delivery is at least once:
@@ -33,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from collections import OrderedDict
 from datetime import datetime
@@ -40,13 +49,15 @@ from typing import Any, Awaitable, Callable, Collection, Coroutine, Mapping, Opt
 
 from cogno_sync._numbers import count, seconds
 from cogno_sync.jobs._calls import apart, ended, followed, hook, leave
-from cogno_sync.jobs.reminders import ERROR_OTHER, Reminder, error_class
+from cogno_sync.jobs.reminders import ERROR_OTHER, Reminder, asked_for, error_class
 from cogno_sync.jobs.senders import Digest, SendOutcome, classify_send_exception, shown
 from cogno_sync.workers.heartbeat import watched
 
 log = logging.getLogger(__name__)
 
 
+#: How many rows the worker remembers as changed since they were claimed.
+_CHANGED = 1000
 #: How long a pass may take when the store does not say how long it claims for.
 _NO_LEASE_PASS_S = 600.0
 
@@ -128,15 +139,18 @@ class ReminderWorker:
         self._clock = clock
         #: What was sent and could not be settled, oldest first.
         self._unsettled: "OrderedDict[tuple[str, str, datetime], None]" = OrderedDict()
+        #: What :meth:`_look` read in a row that had changed, for the next time it is claimed.
+        self._changed: "OrderedDict[tuple[str, str, datetime], tuple[object, ...]]" = OrderedDict()
         self._lease_s, self._max_send_s = self._bounds(max_send_s, unclaimed_store is True)
 
     def _bounds(self, max_send_s: "Optional[float]", unclaimed: bool,
                 ) -> "tuple[Optional[float], Optional[float]]":
         name = type(self._store).__name__
-        needed = ["mark_abandoned"] + ([] if unclaimed else ["note_doubt"])
+        needed = ["mark_abandoned", "get"] + ([] if unclaimed else ["note_doubt", "release"])
         for method in needed + ([] if self._as_delivered else ["mark_rehearsed"]):
             if not callable(getattr(self._store, method, None)):
-                raise TypeError(f"{name} has no {method}: it cannot say how a reminder ended")
+                raise TypeError(f"{name} has no {method}: it cannot say how a reminder ended, nor "
+                                "whether it still holds")
         lease = getattr(self._store, "lease_s", None)
         if lease is None and not unclaimed:
             raise TypeError(f"{name} has no lease_s: nothing says that `due` claims what it returns, and "
@@ -169,19 +183,24 @@ class ReminderWorker:
     async def _drain(self, now: datetime, abandoned: "dict[str, dict[str, int]]") -> int:
         rehearsed = self._rehearsals()
         started = self._clock()         # BEFORE the claim: it can only end later than this says
-        rows = await self._store.due(now)
+        until = math.inf if self._lease_s is None else started + self._lease_s
+        # What each row said when it was claimed is taken NOW: a store may hand out its own objects.
+        rows = [(r, (r.tenant_id, r.reminder_id, r.due_at), asked_for(r)) for r in await self._store.due(now)]
         delivered = 0
         seen: "set[tuple[str, str, datetime]]" = set()
-        for i, r in enumerate(rows):
-            key = (r.tenant_id, r.reminder_id, r.due_at)
+        for i, (r, key, claimed) in enumerate(rows):
             why = ("no_tenant" if not r.tenant_id else "terminal" if r.sent
                    else "repeated" if key in seen else "")
             if why:
                 log.error("event=reminder_refused id=%s reason=%s — not sent", r.reminder_id, why)
                 continue
             seen.add(key)
-            if self._lease_s is not None and self._max_send_s is not None \
-                    and started + self._lease_s - self._clock() <= self._max_send_s:
+            if key not in self._unsettled:      # one that left is only settled
+                there = await apart(None, self._look, key, claimed, until)
+                if there is None:
+                    continue
+                r = there
+            if self._max_send_s is not None and until - self._clock() <= self._max_send_s:
                 log.warning("event=reminder_claim_expired left=%d — the claim could end before the next "
                             "send does; the rest waits for the next claim", len(rows) - i)
                 break
@@ -189,6 +208,32 @@ class ReminderWorker:
             left: "asyncio.Future[None]" = asyncio.get_running_loop().create_future()
             delivered += await self._whole(self._deliver(r, key, rehearse, abandoned, left), left)
         return delivered
+
+    async def _look(self, key: "tuple[str, str, datetime]", claimed: "tuple[object, ...]",
+                    until: float) -> "Optional[Reminder]":
+        """The row as the store has it now, or ``None`` when it is not the message that was claimed: it is
+        then not sent, and one that is still pending goes back to the queue."""
+        tenant_id, reminder_id, due_at = key
+        r = await self._store.get(reminder_id, tenant_id)
+        if r is not None and (r.tenant_id, r.reminder_id) != key[:2]:
+            raise LookupError("the store answered with another row")
+        before = self._changed.pop(key, None)
+        why = "cancelled" if r is None else "ended" if r.sent else "moved" if r.due_at != due_at else ""
+        # A store whose `due` and `get` do not read a field alike shows every row as changed, for ever. What
+        # `get` answered twice in a row was changed by nobody.
+        if not why and asked_for(r) not in (claimed, before):
+            why = "changed"
+            self._changed[key] = asked_for(r)
+            while len(self._changed) > _CHANGED:
+                self._changed.popitem(last=False)
+            release = getattr(self._store, "release", None)
+            if release is not None and self._clock() < until:       # after it, the claim may be another's
+                await release(reminder_id, due_at)
+        if why:
+            log.info("event=reminder_withdrawn id=%s tenant=%s reason=%s — not sent", reminder_id, tenant_id,
+                     why)
+            return None
+        return r
 
     def _rehearsals(self) -> "frozenset[str]":
         named = self._rehearsal_tenants()

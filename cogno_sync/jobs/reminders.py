@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 from typing import Callable, Mapping, Optional, Protocol, Union, runtime_checkable
 from zoneinfo import ZoneInfo
@@ -234,6 +234,18 @@ class Reminder:
             self.status = STATUS_DELIVERED
 
 
+#: What the WORKER writes on a row, through its store. Every other field is what a person asked for.
+WRITTEN_BY_THE_WORKER = frozenset({"sent", "status", "attempts", "delivered_at", "last_error", "doubt_channel"})
+_ASKED_FOR = tuple(f.name for f in fields(Reminder) if f.name not in WRITTEN_BY_THE_WORKER)
+
+
+def asked_for(reminder: Reminder) -> "tuple[object, ...]":
+    """What a person asked for with this row, to tell whether it was CHANGED since it was read: the hour, the
+    recipient, the text, and every other field but the ones of :data:`WRITTEN_BY_THE_WORKER`. A field added
+    to the row counts from the day it is added."""
+    return tuple(getattr(reminder, name) for name in _ASKED_FOR)
+
+
 def is_next_occurrence(there: Reminder, new: Reminder) -> bool:
     """Is ``new`` the NEXT occurrence of the repeating task whose last one is ``there``, a row that ended?
 
@@ -257,7 +269,8 @@ class ReminderStore(Protocol):
     * **``due`` CLAIMS what it returns**, atomically: no other caller, in this process or another, is
       handed the same row for ``lease_s`` seconds (``FOR UPDATE SKIP LOCKED`` and a stamp, in SQL).
       The claim expires by itself, so the rows of a process that died come back. Bound how many rows
-      one call returns: they are sent one by one, inside the lease.
+      one call returns: they are sent one by one, inside the lease. A claim is for the hour it was made
+      for: a row that ``add`` moves is not claimed any more.
     * **Every settle is CONDITIONAL on ``due_at``**, the value the row had when it was claimed. A row
       that moved in the meantime refuses (``False``, ``0``) and keeps its new hour. The argument has no
       default: a guard that may be left out is one that switches itself off.
@@ -269,6 +282,9 @@ class ReminderStore(Protocol):
     * **``add`` never changes the TENANT of a row.** An id that belongs to another one is an error
       (:class:`OwnedByAnotherTenant`) and nothing is written. In SQL the condition is part of the upsert.
     * **``get`` and ``cancel`` take the tenant.** It is required, and an empty one finds nothing.
+    * **``get`` reads what is there NOW**, field by field as ``due`` answers it, and not a copy that is kept
+      or a replica that is behind. The worker asks it right before each send, and what it answers is why a
+      reminder that was cancelled or changed a moment ago does not go out.
     """
 
     #: How many seconds a claim holds. A worker sends nothing it could not finish inside it.
@@ -285,6 +301,8 @@ class ReminderStore(Protocol):
     # a while first, or several workers spend all the attempts within seconds.
     async def bump_attempt(self, reminder_id: str, due_at: datetime) -> int: ...
     async def note_doubt(self, reminder_id: str, due_at: datetime, channel: str) -> bool: ...
+    # The claim was not used: the row may be claimed again at once, and pays no attempt.
+    async def release(self, reminder_id: str, due_at: datetime) -> bool: ...
     async def get(self, reminder_id: str, tenant_id: str) -> "Optional[Reminder]": ...
     async def cancel(self, reminder_id: str, tenant_id: str) -> bool: ...
     # What one person still has to receive, soonest first; and what one person scheduled for others
@@ -398,6 +416,10 @@ class InMemoryReminderStore:
             return False
         r.doubt_channel = channel
         return True
+
+    async def release(self, reminder_id: str, due_at: datetime) -> bool:
+        r = self._claimed(reminder_id, due_at)
+        return r is not None and not r.sent and self._claims.pop(reminder_id, None) is not None
 
     def _find(self, reminder_id: str, tenant_id: "Optional[str]") -> "Optional[Reminder]":
         r = self._by_id.get(reminder_id)

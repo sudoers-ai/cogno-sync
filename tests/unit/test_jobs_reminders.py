@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import fields, replace
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -368,3 +369,24 @@ async def test_the_unguarded_store_has_none_of_it():
     assert set(await store.status_counts("globex")) == {"pending", "delivered", "abandoned"}
     assert await store.cancel("r1", "acme") is False
     assert await store.cancel("r1") is True
+
+
+async def test_a_claim_that_was_not_used_is_given_back_and_costs_no_attempt():
+    store = InMemoryReminderStore()
+    await store.add(row())
+    assert await store.release("r1", NOON) is False, "nobody had claimed it"
+    assert len(await store.due(NOON)) == 1 and await store.due(NOON) == []
+    assert await store.release("r1", NOON + timedelta(hours=1)) is False, "a claim is for its hour"
+    assert await store.release("other", NOON) is False
+    assert await store.release("r1", NOON) is True and [r.attempts for r in await store.due(NOON)] == [0]
+    await store.mark_sent("r1", NOON)
+    assert await store.release("r1", NOON) is False and await store.due(NOON) == []
+
+
+def test_every_field_is_what_a_person_asked_for_unless_the_worker_writes_it():
+    """A field added to the row later counts as a change of the message without anybody listing it."""
+    asked = rem.asked_for(row())
+    assert len(asked) + len(rem.WRITTEN_BY_THE_WORKER) == len(fields(Reminder))
+    assert rem.asked_for(row(sent=True, attempts=3, doubt_channel="wa", last_error="other")) == asked
+    assert rem.asked_for(replace(row(), summary="other words")) != asked
+    assert rem.asked_for(replace(row(), recipient="bia")) != asked

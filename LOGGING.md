@@ -117,6 +117,7 @@ every log call and every `raise` of the package.
 | | `event=reminder_would_send` | INFO — `LoggingReminderSender`: nothing left |
 | `cogno_sync.jobs.worker` | `event=reminder_sent` | INFO — delivered and settled; `counted=` is what `on_sent` answered |
 | | `event=reminder_sunk` | INFO — the tenant is rehearsing: nothing left |
+| | `event=reminder_withdrawn` | INFO — the row was read again right before its send and is not what was claimed, so nothing was sent: `reason=cancelled`, `ended` (somebody else settled it), `moved` (it waits for its new hour) or `changed` (it goes out at the next claim, as it is now). `changed` for EVERY row is a store whose `due` and `get` do not read the same fields: each goes out one claim late |
 | | `event=reminder_send_failed` | the sender raised, or did not answer within `max_send_s` (`error=TimeoutError`); the row is tried again |
 | | `event=reminder_abandoned` | given up on: `error=` is its class, `permanent=True` when the sender said so, `settled=False` when the row had moved and stays queued |
 | | `event=reminder_unsettled` | the message left and `mark_sent` failed, or was cut by a stop. This worker will only mark it; another one, or this one after a restart, would send it again |

@@ -350,6 +350,9 @@ asyncio.run(main())
   lease, so two workers do not send the same row; a send is bounded by `max_send_s`, and none
   starts that the claim could not outlast. A message may still arrive twice, in the five ways that
   section 9 of `docs/HOST_INTEGRATION.md` lists.
+- **What was cancelled does not go out.** Each row is read again right before its send. One that was
+  cancelled, moved or changed since it was claimed is not sent as it was. Once the send has begun it is too
+  late, and the guide says what happens then.
 - **One bad row stops nobody else.** A sender that raises, hangs or cancels itself has failed that
   reminder, a hook has `hook_timeout_s` seconds, and only a cancellation of the loop ends the loop.
 - **An hour has one form**: a `datetime` with no time zone, on the declared clock. `add` raises for any
