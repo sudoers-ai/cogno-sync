@@ -93,7 +93,7 @@ every log call and every `raise` of the package.
 | `cogno_sync.idempotency` | `event=claim_store_unavailable` | duplicates are not being caught right now |
 | | `event=claim_release_failed` | a claim will expire by TTL rather than be released |
 | `cogno_sync.daily_cap` | `event=daily_cap_error` | the ceiling is not counting right now: this hit was not measured, and `hit` returned 0 |
-| `cogno_sync.asgi` | `event=rate_limited` | a request was answered 429 (INFO-shaped, kept at WARNING so it is visible without turning INFO on for the hot path) |
+| `cogno_sync.asgi` | `event=rate_limited` | a request was answered 429, `path=` percent-encoded (INFO-shaped, kept at WARNING so it is visible without turning INFO on for the hot path) |
 | | `event=request_body_too_large` | `read_bounded` / `capped_body_route` answered 413: the body passed the ceiling of that `door` (`limit` in bytes) |
 | | `event=request_body_timeout` | INFO — `read_bounded` answered 408: the body did not arrive within `wait_s`, or the client left (`left=True`). From `capped_body_route`, which has no deadline, only the second |
 | `cogno_sync.group_lock` | `event=group_room_lock_failed` | a Redis error while taking or releasing the room lock — fail CLOSED: the caller is told the room is busy and runs NOTHING (a plain timeout is silent, not this event) |
