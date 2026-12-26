@@ -12,6 +12,8 @@ of a key, need the opposite. This package decides per ROUTE, and every answer sa
   it cannot count, and one of this process alone, which is bounded and is used only by its name.
 * :mod:`cogno_sync.http_limits.routes` says which limits a path is under, who the caller is, and who is
   not counted at all.
+* :mod:`cogno_sync.http_limits.sends` is the limit of a message that goes to a person's mailbox: so many
+  per recipient, and so many a day for everybody together.
 * :mod:`cogno_sync.http_limits.asgi` is the middleware, the only module here that needs Starlette (the
   ``[asgi]`` extra).
 

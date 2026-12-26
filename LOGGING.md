@@ -147,6 +147,7 @@ every log call and every `raise` of the package.
 | `cogno_sync.http_limits.routes` | `event=http_limit_key_failed` | your `key` raised: the call is refused, and `http_limit_no_caller` follows |
 | | `event=http_limit_bypass_failed` | your `bypass` raised: the call was counted like any other |
 | | `event=http_limit_identify_failed` | the `identify` you gave `signed_in_or` raised: the caller was counted by `otherwise`, like one who has not signed in |
+| `cogno_sync.http_limits.sends` | `event=send_day_ceiling` | everybody together reached `per_day=` sends of the day: nobody is sent another until the next one |
 | `cogno_sync.drain` | `event=drain_file_cleared` | a request file with no live writer was removed, and this process takes work again; carries the writer's `pid` (`-` when unreadable) and the file's `age_s` |
 
 The two `request_body_*` lines carry the `door=` the caller named and nothing of the request. The
