@@ -44,8 +44,9 @@ class RouteLimit:
     """A :class:`~cogno_sync.http_limits.limits.Limit` over the paths that begin with ``prefixes``, one
     bucket for each caller that ``key`` names. All the prefixes of one ``RouteLimit`` share that bucket.
 
-    A prefix is compared letter by letter: ``/login`` covers ``/login/x``, and ``/logins`` too. End it
-    with ``/`` when it must not.
+    A prefix is compared letter by letter: ``/login`` covers ``/login`` and ``/login/x``, and ``/logins``
+    too. End it with ``/`` when it must not: ``/login/`` covers ``/login`` and ``/login/x``, and not
+    ``/logins``.
 
     ``key`` returns a text that is not empty. When it raises, or returns anything else, the call is
     refused, and an error is not a way around the limit. **What it returns is the limit**: a caller who
@@ -119,10 +120,14 @@ def begins(path: str, root_path: str, prefixes: "Sequence[str]", *, whole: bool 
     ``root_path`` is what a proxy, or a mount, put in front of the application. Servers differ in whether
     ``path`` has it, and people differ in whether they write it, so the prefix may begin at any ``/`` of
     it. A prefix that is written without it is still the prefix of that route. A ``root_path`` that ends
-    in ``/`` counts whole: a server puts it before the path as it is, and leaves two slashes."""
+    in ``/`` counts whole: a server puts it before the path as it is, and leaves two slashes.
+
+    A prefix that ends in ``/`` covers the path without it too, because that is the route it names. One
+    line feed at the end of ``path`` is not read: the pattern of a route lets it by."""
     root = root_path.rstrip("/")
     full = path if path == root or path.startswith(root + "/") else root + path
     starts = [at for at in range(len(root_path) + 1) if full.startswith("/", at)]
+    full = full.removesuffix("\n") + "/"
     return any(full.startswith(prefix, at) and (not whole or full[at + len(prefix):][:1] in ("", "/"))
                for at in starts for prefix in prefixes)
 

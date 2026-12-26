@@ -89,9 +89,18 @@ def test_a_prefix_is_found_with_and_without_what_a_proxy_or_a_mount_put_in_front
 @pytest.mark.parametrize("path, root_path, prefix", [
     ("/a/login", "", "/login"), ("/shop/x/login", "/shop", "/login"), ("/shopping", "/shop", "/ping"),
     ("/shop/login", "/sho", "/p/login"), ("login", "", "/login"), ("*", "", "/"), ("//login", "", "/login"),
-    ("/shop", "/shop", "/shop/shop")])
+    ("/shop", "/shop", "/shop/shop"), ("/login", "", "/login/X")])
 def test_a_prefix_is_not_found_in_the_middle_of_the_path(path, root_path, prefix):
     assert begins(path, root_path, (prefix,)) is False
+
+
+@pytest.mark.parametrize("path, plain, ended", [
+    ("/login", True, True), ("/login/", True, True), ("/login/x", True, True), ("/logins", True, False),
+    ("/login\n", True, True), ("/login\n\n", True, False), ("/log", False, False), ("/", False, False)])
+def test_a_prefix_that_ends_with_a_slash_covers_the_path_itself_and_not_a_longer_word(path, plain, ended):
+    for front in ("", "/shop", "/shop/"):
+        assert begins(front + path, front, ("/login",)) is plain
+        assert begins(front + path, front, ("/login/",)) is ended
 
 
 @pytest.mark.parametrize("path, found", [

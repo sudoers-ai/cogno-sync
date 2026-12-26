@@ -143,6 +143,14 @@ def test_a_limit_is_found_behind_a_proxy_and_inside_a_mount(prefix):
     assert [client.get(path, headers=NORA).status_code for _ in range(3)] == [200, 200, 429]
 
 
+@pytest.mark.parametrize("prefix", ["/open", "/open/"])
+@pytest.mark.parametrize("path", ["/open", "/open%0A"], ids=["as it is", "with a line feed"])
+def test_both_forms_of_a_prefix_limit_every_path_that_reaches_the_route(prefix, path):
+    """A route's pattern takes one line feed at the end: ``/open%0A`` runs ``/open``."""
+    client = _app(prefixes=(prefix,))
+    assert [client.get(path, headers=NORA).status_code for _ in range(7)] == [200] * 2 + [429] * 5
+
+
 @pytest.mark.parametrize("front", ["/front", "/front/", "/", ""], ids=["a front", "with its slash", "a slash", "none"])
 def test_a_front_that_ends_with_a_slash_takes_no_limit_away(front):
     """The server puts it before the path as it is, so there are two slashes, and the route still runs."""
