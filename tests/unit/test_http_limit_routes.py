@@ -78,6 +78,7 @@ async def test_a_refusal_spends_nothing_of_the_limits_behind_it():
     ("/login", "", "/login"), ("/login/x", "", "/login"), ("/logins", "", "/login"),
     ("/shop/login", "/shop", "/login"), ("/shop/login", "/shop", "/shop/login"),
     ("/login", "/shop", "/login"), ("/login", "/shop", "/shop/login"), ("/shop/login", "/shop/", "/login"),
+    ("/shop//login", "/shop/", "/login"), ("/shop//login", "/shop//", "/login"), ("//login", "/", "/login"),
     ("/shop/eu/login", "/shop/eu", "/login"), ("/shop/eu/login", "/shop/eu", "/eu/login"),
     ("/shop/eu/login", "/shop/eu", "/shop/eu/login"), ("/login", "/shop/eu", "/eu/login"),
     ("/shop", "/shop", "/shop"), ("/boX/login", "/boX", "/login"), ("/shopping", "/shop", "/shop/shopping"), ("/login", "/", "/login")])

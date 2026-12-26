@@ -143,6 +143,13 @@ def test_a_limit_is_found_behind_a_proxy_and_inside_a_mount(prefix):
     assert [client.get(path, headers=NORA).status_code for _ in range(3)] == [200, 200, 429]
 
 
+@pytest.mark.parametrize("front", ["/front", "/front/", "/", ""], ids=["a front", "with its slash", "a slash", "none"])
+def test_a_front_that_ends_with_a_slash_takes_no_limit_away(front):
+    """The server puts it before the path as it is, so there are two slashes, and the route still runs."""
+    client, url = TestClient(_app().app, root_path=front), f"http://testserver{front}/door/1"
+    assert [client.get(url, headers=NORA).status_code for _ in range(8)] == [200] * 2 + [429] * 6
+
+
 @pytest.mark.parametrize("scope", [{}, {"root_path": None}, {"root_path": ""}],
                          ids=["not there", "none", "empty"])
 async def test_a_server_that_says_nothing_of_what_is_in_front(scope):

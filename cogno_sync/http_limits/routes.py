@@ -118,10 +118,11 @@ def begins(path: str, root_path: str, prefixes: "Sequence[str]", *, whole: bool 
 
     ``root_path`` is what a proxy, or a mount, put in front of the application. Servers differ in whether
     ``path`` has it, and people differ in whether they write it, so the prefix may begin at any ``/`` of
-    it. A prefix that is written without it is still the prefix of that route."""
+    it. A prefix that is written without it is still the prefix of that route. A ``root_path`` that ends
+    in ``/`` counts whole: a server puts it before the path as it is, and leaves two slashes."""
     root = root_path.rstrip("/")
     full = path if path == root or path.startswith(root + "/") else root + path
-    starts = [at for at in range(len(root) + 1) if full.startswith("/", at)]
+    starts = [at for at in range(len(root_path) + 1) if full.startswith("/", at)]
     return any(full.startswith(prefix, at) and (not whole or full[at + len(prefix):][:1] in ("", "/"))
                for at in starts for prefix in prefixes)
 
