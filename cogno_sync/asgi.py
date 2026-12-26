@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+from ipaddress import IPv6Address, IPv6Network, ip_address
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Sequence
 
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -47,6 +49,9 @@ MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
 BODY_TOO_LARGE = "request body too large"
 BODY_TOO_SLOW = "the request body did not arrive in time"
 
+# How some proxies write an address: ``[2001:db8::5]``, ``[2001:db8::5]:4711``, ``192.0.2.7:4711``.
+_DRESSED = re.compile(r"\[([^\]]+)\](?::\d+)?|([\d.]+):\d+")
+
 
 def client_ip_key(request: Request, *, trusted_proxy_hops: int = 1) -> str:
     """The caller's IP, resolved against the number of TRUSTED reverse proxies in front.
@@ -60,15 +65,36 @@ def client_ip_key(request: Request, *, trusted_proxy_hops: int = 1) -> str:
     shorter than the hop count — a direct hit, or a misconfigured deployment — falls back to the
     peer address, never to a client-controlled value. ``anon`` when there is no peer either: a
     limiter must not crash on a missing client.
+
+    A header that arrived in several lines is one chain, in the order of the lines: a proxy may add
+    a line of its own instead of adding to the caller's.
+
+    **An IPv6 caller is the /64 of its address**, ``2001:db8:1:2::/64``: whoever has one connection
+    has all of it, and may write from a new address each time. An IPv4 caller is its address, also when
+    the socket or the proxy wrote it as IPv6. A port is not part of who is calling.
     """
     peer = request.client.host if request.client else "anon"
     if trusted_proxy_hops <= 0:
-        return peer
-    xff = request.headers.get("x-forwarded-for", "")
-    hops = [h.strip() for h in xff.split(",") if h.strip()] if xff else []
+        return _one_caller(peer)
+    chain = ",".join(request.headers.getlist("x-forwarded-for"))
+    hops = [h.strip() for h in chain.split(",") if h.strip()]
     if len(hops) >= trusted_proxy_hops:
-        return hops[-trusted_proxy_hops]
-    return peer
+        return _one_caller(hops[-trusted_proxy_hops])
+    return _one_caller(peer)
+
+
+def _one_caller(written: str) -> str:
+    """What of an address one caller cannot change at will. What is not an address comes back as it is."""
+    dressed = _DRESSED.fullmatch(written)
+    try:
+        address = ip_address((dressed[1] or dressed[2]) if dressed else written)
+    except ValueError:
+        return written
+    if not isinstance(address, IPv6Address):
+        return str(address)
+    if address.ipv4_mapped is not None:
+        return str(address.ipv4_mapped)
+    return str(IPv6Network((int(address) >> 64 << 64, 64)))
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
