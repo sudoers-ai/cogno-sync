@@ -6,6 +6,8 @@ import logging
 
 import pytest
 from starlette.applications import Starlette
+from starlette.datastructures import URL
+from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.testclient import TestClient
@@ -125,13 +127,24 @@ def test_the_refusal_can_be_in_your_own_words():
     assert seen == [("/door/1", LimitResult(Outcome.OVER, "door", retry_after=10.0))]
 
 
-def test_the_path_is_the_one_the_server_decoded_whatever_the_host_header_says():
-    """A path that is put together from the ``Host`` header is one the caller can write."""
+def test_the_path_is_the_one_the_server_decoded_and_not_the_one_of_the_url(monkeypatch):
+    """``request.url`` is put together with the ``Host`` header, which the caller writes, and in some
+    versions of Starlette ``Host: shop.example/x`` moves its path. Here the URL says a path with no limit
+    whatever the version does."""
+    monkeypatch.setattr(HTTPConnection, "url", property(lambda request: URL("http://shop.example/x/door/1")))
     client = _app()
-    hosts = ["shop.example/x", "shop.example?x=", "shop.example#", "a@b/c"]
-    codes = [client.get("/door/1", headers={**NORA, "host": host}).status_code for host in hosts]
-    assert codes == [200, 200, 429, 429]
+    assert [client.get("/door/1", headers=NORA).status_code for _ in range(4)] == [200, 200, 429, 429]
     assert client.get("/%64oor/1", headers=NORA).status_code == 429
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect("/door/1/live", headers=NORA):
+            raise AssertionError("it was accepted")
+
+
+@pytest.mark.parametrize("host", ["shop.example/x", "shop.example?x=", "shop.example#", "a@b/c"])
+def test_no_host_header_moves_a_call_out_of_its_limit(host):
+    client = _app()
+    codes = [client.get("/door/1", headers={**NORA, "host": host}).status_code for _ in range(4)]
+    assert codes == [200, 200, 429, 429]
 
 
 @pytest.mark.parametrize("prefix", ["/door", "/inside/door", "/front/inside/door"])
