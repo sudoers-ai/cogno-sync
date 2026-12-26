@@ -115,7 +115,7 @@ def _caller(route: RouteLimit, request: Any) -> str:
 
 def begins(path: str, root_path: str, prefixes: "Sequence[str]", *, whole: bool = False) -> bool:
     """Does ``path`` begin with one of ``prefixes``? With ``whole`` the prefix must end where a part of
-    the path ends: ``/admin`` is not ``/administrator``.
+    the path ends: ``/admin`` is not ``/administrator``, and ``/admin/`` is the same as ``/admin``.
 
     ``root_path`` is what a proxy, or a mount, put in front of the application. Servers differ in whether
     ``path`` has it, and people differ in whether they write it, so the prefix may begin at any ``/`` of
@@ -128,8 +128,8 @@ def begins(path: str, root_path: str, prefixes: "Sequence[str]", *, whole: bool 
     full = path if path == root or path.startswith(root + "/") else root + path
     starts = [at for at in range(len(root_path) + 1) if full.startswith("/", at)]
     full = full.removesuffix("\n") + "/"
-    return any(full.startswith(prefix, at) and (not whole or full[at + len(prefix):][:1] in ("", "/"))
-               for at in starts for prefix in prefixes)
+    asked = [prefix.rstrip("/") + "/" for prefix in prefixes] if whole else prefixes
+    return any(full.startswith(prefix, at) for at in starts for prefix in asked)
 
 
 def signed_in_or(identify: "Callable[[Any], Optional[str]]", otherwise: KeyOf, *,
@@ -143,7 +143,8 @@ def signed_in_or(identify: "Callable[[Any], Optional[str]]", otherwise: KeyOf, *
     ``only_under`` is where an id counts, and it has no default. Where anybody can open an account, a
     login is not one caller: each new account would be a new bucket. So name the paths whose logins you
     gave out yourself; anywhere else the call is ``otherwise``'s, signed in or not. The paths end where a
-    part of the path ends.
+    part of the path ends: ``/staff`` and ``/staff/`` both cover ``/staff`` and ``/staff/orders``, and
+    not ``/staffing``. ``/`` is every path.
 
     When ``identify`` raises, the caller is ``otherwise``'s too."""
     _function(identify, "identify")

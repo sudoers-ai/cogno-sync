@@ -107,7 +107,10 @@ def test_a_prefix_that_ends_with_a_slash_covers_the_path_itself_and_not_a_longer
     ("/staff", True), ("/staff/", True), ("/staff/7", True), ("/staffing", False), ("/staff.json", False),
     ("/", False), ("/x/staff", False)])
 def test_a_whole_prefix_ends_where_a_part_of_the_path_ends(path, found):
-    assert begins(path, "", ("/none", "/staff"), whole=True) is found
+    for prefix in ("/staff", "/staff/"):
+        assert begins(path, "", ("/none", prefix), whole=True) is found
+        assert begins("/shop" + path, "/shop", ("/none", prefix), whole=True) is found
+        assert begins(path, "", ("/",), whole=True) is True
     assert begins(path, "", ("/staff",)) is path.startswith("/staff")
 
 
@@ -241,6 +244,14 @@ def test_who_has_signed_in_is_one_caller_from_any_address_where_logins_were_give
 def test_anywhere_else_signing_in_buys_no_bucket(path):
     """Where anybody can open an account, a login is a new bucket for the price of a form."""
     assert STAFF(_request(path, who="nora")) == STAFF(_request(path, who="otto")) == STAFF(_request("/staff"))
+
+
+def test_where_the_logins_are_may_be_written_with_a_slash_at_the_end():
+    ended = signed_in_or(lambda request: request.scope.get("who"), _peer, only_under=("/staff/",))
+    for path in ("/staff", "/staff/", "/staff/orders", "/staff//orders", "/staffing", "/menu", "/"):
+        assert ended(_request(path, who="nora")) == STAFF(_request(path, who="nora"))
+    everywhere = signed_in_or(lambda request: request.scope.get("who"), _peer, only_under=("/",))
+    assert {everywhere(_request(path, who="nora")) for path in ("/", "/menu", "/staff/orders")} == {"user:nora"}
 
 
 def test_a_login_that_reads_like_an_address_is_not_that_address():
