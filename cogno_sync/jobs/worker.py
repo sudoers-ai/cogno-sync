@@ -58,8 +58,8 @@ from typing import Any, Awaitable, Callable, Collection, Coroutine, Mapping, Opt
 from cogno_sync._numbers import count, seconds
 from cogno_sync.jobs._calls import apart, ended, followed, hook, leave
 from cogno_sync.jobs.recurring import STATUS_ACTIVE, arm_next, draw_due, hour_to_send
-from cogno_sync.jobs.reminders import ERROR_OTHER, KIND_SCHEDULED_TASK, Reminder, asked_for, error_class
-from cogno_sync.jobs.senders import Digest, SendOutcome, classify_send_exception, shown
+from cogno_sync.jobs.reminders import ERROR_OTHER, KIND_SCHEDULED_TASK, Reminder, asked_for
+from cogno_sync.jobs.senders import Digest, SendOutcome, classify_send_exception, outcome_of, shown
 from cogno_sync.workers.heartbeat import watched
 
 log = logging.getLogger(__name__)
@@ -399,12 +399,7 @@ class ReminderWorker:
         except Exception as exc:  # noqa: BLE001 — see the docstring
             log.warning("event=reminder_send_failed id=%s error=%s", r.reminder_id, type(exc).__name__)
             return SendOutcome(False, classify_send_exception(exc))
-        rehearsed = getattr(out, "rehearsed", False) is True
-        ok = bool(getattr(out, "ok", False)) and not rehearsed
-        return SendOutcome(ok, "" if ok else error_class(getattr(out, "error", "")),
-                           permanent=getattr(out, "permanent", False) is True,
-                           reason="" if ok else str(getattr(out, "reason", "") or ""),
-                           self_settled=getattr(out, "self_settled", False) is True, rehearsed=rehearsed)
+        return outcome_of(out)
 
     # ── how it ends ──────────────────────────────────────────────────────────────────────
     async def _settle(self, r: Reminder, key: "tuple[str, str, datetime]") -> None:
