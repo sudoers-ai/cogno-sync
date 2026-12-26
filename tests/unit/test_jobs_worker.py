@@ -22,8 +22,8 @@ import pytest
 import virtual_time
 from cogno_sync.jobs import _calls
 from cogno_sync.jobs import reminders as rem
-from cogno_sync.jobs.reminders import InMemoryReminderStore, Reminder, UnguardedReminderStore
-from cogno_sync.jobs.senders import LoggingReminderSender, SendOutcome
+from cogno_sync.jobs.reminders import InMemoryReminderStore, Reminder, UnguardedReminderStore, WallClock
+from cogno_sync.jobs.senders import EmailReminderSender, LoggingReminderSender, SendOutcome
 from cogno_sync.jobs.worker import ReminderWorker
 from cogno_sync.workers import heartbeat
 
@@ -114,6 +114,49 @@ async def test_a_permanent_failure_is_given_up_on_at_once(caplog):
     assert await status(store) == ("abandoned", "no_recipient", 0)
     assert "event=reminder_abandoned id=r1 tenant=acme attempts=0 error=no_recipient settled=True " \
            "permanent=True to_sha=d1gest" in caplog.text
+
+
+async def five_passes_by_mail(answer):
+    """One row, and a mailer that always gives this answer: how many mails, how the row ended, who was told.
+    The claim of a pass has ended when the next one comes, so a row that nobody settled is sent again."""
+    clock, mails, told = Clock(), [], []
+
+    class Mailer:
+        def addresses(self, stored):
+            return [stored]
+
+        async def deliver(self, to, subject, body, event):
+            mails.append(to)
+            return answer
+
+    class Tells(EmailReminderSender):
+        async def on_abandoned_row(self, reminder, reason):
+            told.append((reminder.reminder_id, reason))
+    store = await filled(row(recipient="a@example.com"), store=InMemoryReminderStore(clock=clock))
+    sender = Tells(Mailer(), clock=WallClock("UTC"), subject="Your visit", duration_minutes=40,
+                   organizer_email="desk@example.com")
+    w = worker(store, sender, max_attempts=5, clock=clock)
+    for _ in range(5):
+        await w.tick()
+        clock.t += store.lease_s + 1
+    return len(mails), await status(store), told
+
+
+async def test_a_mail_the_server_may_have_taken_is_not_sent_again(caplog):
+    caplog.set_level(logging.DEBUG)
+    lost = SendOutcome(False, "transport", permanent=True, reason="answer_lost")
+    assert await five_passes_by_mail(lost) == (1, ("abandoned", "transport", 0), [("r1", "answer_lost")])
+    assert "event=reminder_abandoned id=r1" in caplog.text and "answer_lost" not in caplog.text
+
+
+async def test_and_with_a_mailer_that_does_not_say_so_it_is_sent_until_the_limit():
+    """The control: the same mailer, without ``permanent``."""
+    mails, end, told = await five_passes_by_mail(SendOutcome(False, "transport", reason="answer_lost"))
+    assert (mails, end) == (5, ("abandoned", "transport", 5)) and [rid for rid, _ in told] == ["r1"]
+
+
+async def test_a_mailer_that_says_it_settled_the_row_does_not_keep_it_in_the_queue():
+    assert await five_passes_by_mail(SendOutcome(True, self_settled=True)) == (1, ("delivered", "", 0), [])
 
 
 async def test_a_sender_with_send_alone_answers_yes_or_no():

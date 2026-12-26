@@ -83,6 +83,12 @@ def test_a_value_is_shown_only_through_the_digest():
     assert senders.shown(len, None) == "0"
 
 
+def test_a_rehearsal_is_read_as_no_delivery_and_a_delivery_as_only_that():
+    rehearsal = senders.outcome_of(SendOutcome(True, self_settled=True, rehearsed=True))
+    assert (rehearsal.ok, rehearsal.self_settled, rehearsal.rehearsed) == (False, True, True)
+    assert senders.outcome_of(SimpleNamespace(ok=1, error="transport", reason="busy")) == SendOutcome(True)
+
+
 # ── one channel ──────────────────────────────────────────────────────────────────────────
 
 async def test_one_channel_sends_the_built_message_and_tells_what_was_said():
@@ -321,6 +327,45 @@ async def test_a_failed_mail_is_a_class_and_no_address_is_no_recipient():
     assert len(mailer.sent) == 1
     with pytest.raises(ValueError, match="duration_minutes"):
         by_mail(mailer, duration_minutes=float("nan"))
+
+
+#: The server may have taken the message, and nobody read its answer.
+LOST = SendOutcome(False, "transport", permanent=True, reason="answer_lost")
+
+
+@pytest.mark.parametrize("answer, said", [
+    (LOST, LOST),
+    (SendOutcome(False, "550 a@example.com", permanent=True), SendOutcome(False, "other", permanent=True)),
+    (SendOutcome(False, "transport", reason="busy"), SendOutcome(False, "transport", reason="busy")),
+    (SendOutcome(False, rehearsed=True), SendOutcome(False, rehearsed=True)),
+    (SendOutcome(True, rehearsed=True), SendOutcome(False, rehearsed=True)),
+], ids=["answer lost", "refused for good", "a reason alone", "rehearsed", "rehearsed and ok"])
+async def test_what_the_mailer_says_of_a_send_is_what_the_sender_answers(answer, said):
+    assert await by_mail(Mailer(answer)).send_outcome(row("a@example.com")) == said
+    assert await by_mail(Mailer(answer)).send(row("a@example.com")) is False
+
+
+@pytest.mark.parametrize("answer, said", [
+    (SendOutcome(True, "transport", permanent=True, reason="answer_lost"), SendOutcome(True)),
+    (SendOutcome(True, self_settled=True), SendOutcome(True)),
+    (SendOutcome(False, rehearsed=True, self_settled=True), SendOutcome(False, rehearsed=True)),
+    (SendOutcome(False, "transport", self_settled=True), SendOutcome(False, "transport")),
+    (SendOutcome(False, "transport", permanent="yes", rehearsed="no"), SendOutcome(False, "transport")),
+    (SendOutcome(False, "transport", permanent=1, rehearsed=1), SendOutcome(False, "transport")),
+    (SendOutcome(False, "transport", reason=ConnectionError(SECRET)), SendOutcome(False, "transport")),
+], ids=["delivery", "settled", "settled rehearsal", "settled failure", "words", "ones", "error as reason"])
+async def test_a_mailer_settles_no_row_and_only_true_says_permanent_or_rehearsed(answer, said):
+    assert await by_mail(Mailer(answer)).send_outcome(row("a@example.com")) == said
+
+
+@pytest.mark.parametrize("answer, said", [
+    (None, SendOutcome(False, "other")), (object(), SendOutcome(False, "other")),
+    (SimpleNamespace(ok=False), SendOutcome(False, "other")), (SimpleNamespace(ok=True), SendOutcome(True)),
+    (SimpleNamespace(error="transport", reason=None), SendOutcome(False, "transport")),
+    (SimpleNamespace(ok=False, error="transport", permanent=True, reason="answer_lost"), LOST),
+], ids=["nothing", "no field", "no error", "ok alone", "no ok", "another class"])
+async def test_an_answer_of_the_mailer_that_leaves_a_field_out_is_read_the_careful_way(answer, said):
+    assert await by_mail(Mailer(answer)).send_outcome(row("a@example.com")) == said
 
 
 # ── nothing leaves ───────────────────────────────────────────────────────────────────────
