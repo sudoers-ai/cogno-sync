@@ -24,7 +24,8 @@ class SendLimiter:
 
     Only a send that the first allows is counted in the second, so repeating one address does not use up
     the day. **Tell the caller the same thing for both refusals**: which one was met says whether somebody
-    else asked for that address. The wait of the second is the longest one of the first, for that reason.
+    else asked for that address. ``retry_after`` is one number for both, for that reason: the recipient's
+    ``allowance.spacing_s``, whatever is left of it. ``limit`` says which one it was, to you.
 
     ``day`` is any :class:`~cogno_sync.daily_cap.DailyCap`, counted under ``<day_name>:<today>``. Its
     adapters answer ``0`` when they could not measure, and never raise. Here a ``0`` is a day that cannot
@@ -44,6 +45,8 @@ class SendLimiter:
         """Take one send to ``recipient``. Fold it before (the case of an address, the punctuation of a
         number): two ways to write one mailbox are two allowances."""
         first = await self._limiter.check(self._per_recipient, recipient)
+        if first.outcome is Outcome.OVER:
+            return self._over(first.limit)
         if not first.allowed:
             return first
         try:
@@ -55,8 +58,12 @@ class SendLimiter:
             return unread(self._all, StoreUnreadable.__name__)
         if sent > self._per_day:
             log.warning("event=send_day_ceiling limit=%s per_day=%d", self._all.name, self._per_day)
-            return LimitResult(Outcome.OVER, self._all.name, retry_after=self._all.allowance.spacing_s)
+            return self._over(self._all.name)
         return first
+
+    def _over(self, limit: str) -> LimitResult:
+        """The refusal, with the one wait there is: what is left of it would say when somebody asked."""
+        return LimitResult(Outcome.OVER, limit, retry_after=self._per_recipient.allowance.spacing_s)
 
 
 __all__ = ["SendLimiter"]

@@ -32,8 +32,8 @@ class Day:
         return self.hits.count(key) if self.answer is None else self.answer[0]
 
 
-def _sends(day, *, per_day=100, limit=CODE, today=lambda: "2031-05-09") -> SendLimiter:
-    return SendLimiter(Limiter(ProcessBuckets(clock=lambda: 0.0)), per_recipient=limit, day=day,
+def _sends(day, *, per_day=100, limit=CODE, today=lambda: "2031-05-09", clock=lambda: 0.0) -> SendLimiter:
+    return SendLimiter(Limiter(ProcessBuckets(clock=clock)), per_recipient=limit, day=day,
                        day_name="codes", per_day=per_day, today=today)
 
 
@@ -65,15 +65,22 @@ async def test_new_mailboxes_stop_at_the_day_and_begin_again_with_the_next(caplo
     assert (await sends.check("person 9")).allowed
 
 
-async def test_the_wait_of_the_day_is_the_longest_one_of_the_mailbox():
-    """So the wait a caller is told does not say which of the two limits it met."""
-    sends = _sends(Day(), per_day=1)
-    await sends.check("nora")
-    everybody = await sends.check("otto")
-    alone = _sends(Day())
-    mailbox = [await alone.check("nora") for _ in range(3)][-1]
-    assert everybody.outcome is mailbox.outcome is Outcome.OVER
-    assert everybody.retry_after == mailbox.retry_after
+@pytest.mark.parametrize("quiet_s", [0, 1, 120, 300, 419])
+async def test_the_wait_says_neither_which_limit_was_met_nor_when_somebody_else_asked(quiet_s):
+    """Nora used up her allowance ``quiet_s`` ago, and now a stranger types her address. A wait that got
+    shorter with the time would tell the stranger that she asked, and when."""
+    now = [0.0]
+    mailbox = _sends(Day(), clock=lambda: now[0])
+    for _ in range(2):
+        await mailbox.check("nora")
+    now[0] += quiet_s
+    of_the_mailbox = await mailbox.check("nora")
+    closed = _sends(Day(), per_day=1)
+    await closed.check("otto")
+    of_the_day = await closed.check("iris")
+    assert of_the_mailbox.outcome is of_the_day.outcome is Outcome.OVER
+    assert of_the_mailbox.retry_after == of_the_day.retry_after == CODE.allowance.spacing_s
+    assert (of_the_mailbox.limit, of_the_day.limit) == ("code", "codes")       # you are told, in the log
 
 
 async def test_the_shared_counter_that_failed_closes_the_send():
