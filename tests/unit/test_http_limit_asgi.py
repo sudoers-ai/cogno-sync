@@ -159,9 +159,12 @@ def test_a_limit_is_found_behind_a_proxy_and_inside_a_mount(prefix):
 @pytest.mark.parametrize("prefix", ["/open", "/open/"])
 @pytest.mark.parametrize("path", ["/open", "/open%0A"], ids=["as it is", "with a line feed"])
 def test_both_forms_of_a_prefix_limit_every_path_that_reaches_the_route(prefix, path):
-    """A route's pattern takes one line feed at the end: ``/open%0A`` runs ``/open``."""
+    """Some versions of the router run ``/open`` for ``/open%0A`` (a pattern takes one line feed at
+    the end) and others answer 404. Either way the call is counted: the limit never depends on it."""
     client = _app(prefixes=(prefix,))
-    assert [client.get(path, headers=NORA).status_code for _ in range(7)] == [200] * 2 + [429] * 5
+    codes = [client.get(path, headers=NORA).status_code for _ in range(7)]
+    assert 429 not in codes[:2] and codes[2:] == [429] * 5
+    assert codes[0] == codes[1] and (path != "/open" or codes[0] == 200)
 
 
 @pytest.mark.parametrize("front", ["/front", "/front/", "/", ""], ids=["a front", "with its slash", "a slash", "none"])
