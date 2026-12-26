@@ -10,6 +10,12 @@ of a key, need the opposite. This package decides per ROUTE, and every answer sa
   :class:`~cogno_sync.http_limits.limits.Limiter` that asks a store.
 * :mod:`cogno_sync.http_limits.buckets` holds the two stores: one shared through Redis, which RAISES when
   it cannot count, and one of this process alone, which is bounded and is used only by its name.
+* :mod:`cogno_sync.http_limits.routes` says which limits a path is under, who the caller is, and who is
+  not counted at all.
+* :mod:`cogno_sync.http_limits.asgi` is the middleware, the only module here that needs Starlette (the
+  ``[asgi]`` extra).
 
-**What is yours:** the numbers, and who is calling. Import the modules by their own names.
+**What is yours:** the paths, the numbers, and the two functions that read a request: who is calling,
+and who is not counted. This package reads no header, no environment variable and no token. Import the
+modules by their own names.
 """

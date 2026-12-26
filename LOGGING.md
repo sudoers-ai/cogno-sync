@@ -63,7 +63,8 @@ that loses its lock is ERROR here (`worker_lock_lost`) as well as WARNING in `wo
 (`worker_lock_probe_failed`), which is only the check that failed.
 
 `cogno_sync.http_limits` logs one line per refused call, and **no line says who was calling, nor the
-path**: only the name you gave the limit.
+path**: only the name you gave the limit. To log more about a refusal, do it in the middleware's
+`answer=`, which gets the request and the result.
 
 `cogno_sync.inflight` logs nothing: it is a number to read, in your health payload.
 
@@ -143,6 +144,9 @@ every log call and every `raise` of the package.
 | | `event=http_limit_no_caller` | your `key` named nobody (nothing, or not a text): the call was refused |
 | `cogno_sync.http_limits.buckets` | `event=http_limit_crowded` | in this process, every place of the limit is taken (`callers=`): whoever is new shares one bucket until places are free. Said once, and again only after the table was half empty |
 | | `event=http_limit_per_process` | at start-up: there is no shared store and you asked to count per process, so N workers allow N times the limit |
+| `cogno_sync.http_limits.routes` | `event=http_limit_key_failed` | your `key` raised: the call is refused, and `http_limit_no_caller` follows |
+| | `event=http_limit_bypass_failed` | your `bypass` raised: the call was counted like any other |
+| | `event=http_limit_identify_failed` | the `identify` you gave `signed_in_or` raised: the caller was counted by `otherwise`, like one who has not signed in |
 | `cogno_sync.drain` | `event=drain_file_cleared` | a request file with no live writer was removed, and this process takes work again; carries the writer's `pid` (`-` when unreadable) and the file's `age_s` |
 
 The two `request_body_*` lines carry the `door=` the caller named and nothing of the request. The
