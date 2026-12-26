@@ -368,6 +368,22 @@ async def test_an_answer_of_the_mailer_that_leaves_a_field_out_is_read_the_caref
     assert await by_mail(Mailer(answer)).send_outcome(row("a@example.com")) == said
 
 
+@pytest.mark.parametrize("error", rem.VALID_REMINDER_ERRORS)
+async def test_a_failure_the_mailer_does_not_call_permanent_never_is(error):
+    """Whatever its class: a mail refused for now is tried again, and giving up on it would lose it."""
+    assert await by_mail(Mailer(SendOutcome(False, error))).send_outcome(row("a@example.com")) == \
+        SendOutcome(False, error)
+
+
+async def test_a_mailer_that_raises_has_not_answered():
+    """The worker reads the exception as a failure, says it, and tries again."""
+    class Raises(Mailer):
+        async def deliver(self, *args):
+            raise ConnectionError(SECRET)
+    with pytest.raises(ConnectionError):
+        await by_mail(Raises()).send_outcome(row("a@example.com"))
+
+
 # ── nothing leaves ───────────────────────────────────────────────────────────────────────
 
 async def test_a_rehearsal_is_not_a_delivery_unless_asked_to_say_so(caplog):

@@ -116,9 +116,10 @@ async def test_a_permanent_failure_is_given_up_on_at_once(caplog):
            "permanent=True to_sha=d1gest" in caplog.text
 
 
-async def five_passes_by_mail(answer):
-    """One row, and a mailer that always gives this answer: how many mails, how the row ended, who was told.
-    The claim of a pass has ended when the next one comes, so a row that nobody settled is sent again."""
+async def five_passes_by_mail(*answers):
+    """One row, and a mailer that gives these answers (the last one repeats): how many mails, how the row ended,
+    who was told. The claim of a pass has ended when the next one comes, so a row that nobody settled is sent
+    again."""
     clock, mails, told = Clock(), [], []
 
     class Mailer:
@@ -127,7 +128,7 @@ async def five_passes_by_mail(answer):
 
         async def deliver(self, to, subject, body, event):
             mails.append(to)
-            return answer
+            return answers[min(len(mails), len(answers)) - 1]
 
     class Tells(EmailReminderSender):
         async def on_abandoned_row(self, reminder, reason):
@@ -153,6 +154,17 @@ async def test_and_with_a_mailer_that_does_not_say_so_it_is_sent_until_the_limit
     """The control: the same mailer, without ``permanent``."""
     mails, end, told = await five_passes_by_mail(SendOutcome(False, "transport", reason="answer_lost"))
     assert (mails, end) == (5, ("abandoned", "transport", 5)) and [rid for rid, _ in told] == ["r1"]
+
+
+async def test_a_mail_refused_for_now_is_tried_again_and_arrives():
+    refused = SendOutcome(False, "channel_4xx")
+    assert await five_passes_by_mail(refused, refused, SendOutcome(True)) == (3, ("delivered", "", 2), [])
+
+
+async def test_a_delivery_that_also_says_permanent_is_a_delivery():
+    store = await filled()
+    assert await worker(store, Sender(SendOutcome(True, permanent=True))).tick() == 1
+    assert (await status(store))[0] == "delivered"
 
 
 async def test_a_mailer_that_says_it_settled_the_row_does_not_keep_it_in_the_queue():

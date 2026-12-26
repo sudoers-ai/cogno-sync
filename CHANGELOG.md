@@ -48,7 +48,8 @@
   `EmailReminderSender` kept `ok` and `error` of what the mailer answered and dropped the rest, so a mail
   whose answer was lost went out up to `max_attempts` times. `permanent`, `reason` and `rehearsed` now reach
   the worker. `self_settled` does not, because a mailer does not touch the store. A rehearsal is not a
-  delivery, even with `ok=True`.
+  delivery, even with `ok=True`. An answer with no `ok` is a failure that is tried again, and no longer raises,
+  so `event=reminder_send_failed` does not name it. `outcome_of` (new) is that reading, and the worker's too.
 
 ### Added
 
