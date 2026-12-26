@@ -11,6 +11,17 @@
   `errno=`, a number or `None`. `cron_job_orphaned` takes `action=` from the job, not from the exception the handler
   raised. A test reads every log call and every `raise` of the package from its source. It follows an
   exception into a helper that logs its argument, and knows a logger by its other names.
+- **`client_ip_key` gives a caller no key of the caller's own choice.** `RateLimitMiddleware` uses it
+  unless you pass a `key_fn`.
+  - An `X-Forwarded-For` that arrives in several lines is one chain. Only the first line was read, and
+    behind a proxy that adds a line of its own that is the one the caller wrote: a new key for each request.
+  - An IPv6 caller is the /64 of its address (`2001:db8:1:2::/64`), because one connection has all of it. An
+    IPv4 address written as IPv6 (`::ffff:192.0.2.7`) is that IPv4 address, and a port is left out.
+  - On the upgrade each IPv6 caller begins with a full bucket, once. A stand-in for the request in a test
+    of yours needs Starlette's `Headers`: a `dict` has no `getlist`.
+- **`RateLimitMiddleware` reads the path the server decoded**, and not the one of `request.url`, which is put
+  together with the `Host` header. In some versions of Starlette `Host: shop.example/x` moved that path, and
+  a guarded prefix had no limit. `path=` in `event=rate_limited` is now percent-encoded.
 - The real-Redis suite's skip reason prints the scheme, host and port of `COGNO_TEST_REDIS_URL`, and
   nothing else of it.
 
@@ -36,6 +47,20 @@
 
 ### Added
 
+- `http_limits` — how often a caller may reach an HTTP route, and what happens when nobody can count.
+  `http_limits.limits` has the checked numbers (`Allowance`), the named `Limit` and the typed
+  `LimitResult`; `http_limits.routes` says which limits a path is under, and takes two functions of yours:
+  who is calling, and who is not counted (`bypass`; without one nobody is let by, and one that raises lets
+  nobody by); `http_limits.asgi` is the middleware (`429` over the limit, `503` when a protected limit
+  cannot count), for WebSocket handshakes too; `http_limits.sends` limits what goes to a person's mailbox,
+  per caller, per recipient and per UTC day for everybody together. **A limit is protected unless it says
+  `protected=False`: when its store fails, or does not answer in time, it REFUSES.** One that is not
+  protected lets the call through as `Outcome.UNCOUNTED`, never as a counted one. A `SendLimiter` that one
+  caller could use up for everybody is not built, unless it says `one_caller_may_close_the_day=True`.
+  `RedisBuckets` shares the script of `RedisTokenBucketLimiter` and raises where that one lets through.
+  `ProcessBuckets`, which counts in one process only, is used by its name and holds at most `max_callers`
+  buckets for each limit. No header is read, and no log line, store key or error carries the caller or the
+  path. **This widens what the library owns**: it now also decides which HTTP call goes on.
 - `cron` — a queue of scheduled jobs and the pass that drains it: `CronJob`, the `CronStore` port,
   `InMemoryCronStore` and `CronWorker`. A recurring job is enqueued again only after a success, and
   `UnknownCronAction` ends a job the handler has no code for as `ORPHANED`, with a warning that

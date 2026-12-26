@@ -17,7 +17,9 @@ This library follows the Cogno house rule: **libraries emit, the host configures
   `event=reminder_channel_refused` (a row or a channel that must not be used was handed over). In
   `cogno_sync.workers.runner`: `event=worker_died`, `event=worker_failed` and
   `event=worker_lock_lost`, a loop that is not running any more. `event=worker_pass_stuck`
-  (`workers.heartbeat`): a loop that is running and does nothing, because one pass does not end.
+  (`workers.heartbeat`): a loop that is running and does nothing, because one pass does not end. In
+  `cogno_sync.http_limits`: `event=http_limit_closed`, a protected route that refuses everybody because
+  nothing can count its calls.
 - **WARNING** — the fail-open paths, and they are the ones worth alerting on: the guard you
   configured is not running right now. Anything genuinely fatal elsewhere propagates as an
   exception instead of being logged.
@@ -60,6 +62,10 @@ ended as cancelled while nobody was stopping the worker; it counts as a failure 
 that loses its lock is ERROR here (`worker_lock_lost`) as well as WARNING in `workers.singleton`
 (`worker_lock_probe_failed`), which is only the check that failed.
 
+`cogno_sync.http_limits` logs one line per refused call, and **no line says who was calling, nor the
+path**: only the name you gave the limit. To log more about a refusal, do it in the middleware's
+`answer=`, which gets the request and the result.
+
 `cogno_sync.inflight` logs nothing: it is a number to read, in your health payload.
 
 `cogno_sync.sliding_window` logs nothing. Its stores return the decision, and its Redis store
@@ -87,7 +93,7 @@ every log call and every `raise` of the package.
 | `cogno_sync.idempotency` | `event=claim_store_unavailable` | duplicates are not being caught right now |
 | | `event=claim_release_failed` | a claim will expire by TTL rather than be released |
 | `cogno_sync.daily_cap` | `event=daily_cap_error` | the ceiling is not counting right now: this hit was not measured, and `hit` returned 0 |
-| `cogno_sync.asgi` | `event=rate_limited` | a request was answered 429 (INFO-shaped, kept at WARNING so it is visible without turning INFO on for the hot path) |
+| `cogno_sync.asgi` | `event=rate_limited` | a request was answered 429, `path=` percent-encoded (INFO-shaped, kept at WARNING so it is visible without turning INFO on for the hot path) |
 | | `event=request_body_too_large` | `read_bounded` / `capped_body_route` answered 413: the body passed the ceiling of that `door` (`limit` in bytes) |
 | | `event=request_body_timeout` | INFO — `read_bounded` answered 408: the body did not arrive within `wait_s`, or the client left (`left=True`). From `capped_body_route`, which has no deadline, only the second |
 | `cogno_sync.group_lock` | `event=group_room_lock_failed` | a Redis error while taking or releasing the room lock — fail CLOSED: the caller is told the room is busy and runs NOTHING (a plain timeout is silent, not this event) |
@@ -132,6 +138,16 @@ every log call and every `raise` of the package.
 | | `event=reminder_store_failed` | ERROR — the store failed on this row (`error=` is the class). The rows behind it go on, and it goes last from now on. The same `id=` in every pass is a row somebody must look at: nothing it needs written is written |
 | | `event=reminder_tick_failed` | ERROR — the store failed on a row, on three in a row (it ended the pass), or on the claim itself; or something else of the pass raised. The loop goes on |
 | | `event=reminder_tick_hook_failed` | your `on_tick` raised; the loop goes on |
+| `cogno_sync.http_limits.limits` | `event=http_limit_refused` | a call over its limit was refused |
+| | `event=http_limit_closed` | ERROR — the store could not be read (`error=` is the class) and the limit is protected: the call was refused, and so is every other until the store answers |
+| | `event=http_limit_uncounted` | the store could not be read and the limit is `protected=False`: the call went through and nothing counted it. This limit is not limiting right now |
+| | `event=http_limit_no_caller` | your `key` named nobody (nothing, or not a text): the call was refused |
+| `cogno_sync.http_limits.buckets` | `event=http_limit_crowded` | in this process, every place of the limit is taken (`callers=`): whoever is new shares one bucket until places are free. Said once, and again only after the table was half empty |
+| | `event=http_limit_per_process` | at start-up: there is no shared store and you asked to count per process, so N workers allow N times the limit |
+| `cogno_sync.http_limits.routes` | `event=http_limit_key_failed` | your `key` raised: the call is refused, and `http_limit_no_caller` follows |
+| | `event=http_limit_bypass_failed` | your `bypass` raised: the call was counted like any other |
+| | `event=http_limit_identify_failed` | the `identify` you gave `signed_in_or` raised: the caller was counted by `otherwise`, like one who has not signed in |
+| `cogno_sync.http_limits.sends` | `event=send_day_ceiling` | everybody together reached `per_day=` sends of the day: nobody is sent another until the next one |
 | `cogno_sync.drain` | `event=drain_file_cleared` | a request file with no live writer was removed, and this process takes work again; carries the writer's `pid` (`-` when unreadable) and the file's `age_s` |
 
 The two `request_body_*` lines carry the `door=` the caller named and nothing of the request. The

@@ -55,8 +55,11 @@ the safe default (guard everything). Two notes from operating this:
   the 401. Give such a router `route_class=capped_body_route(limit, door=…)`; a route that reads
   the request itself calls `read_bounded` with a limit of its own. The limits are yours: size each
   from what the route is for.
-- `trusted_proxy_hops` must match your real topology. Too low and a caller can forge a fresh
-  identity per request; too high and everyone collapses onto the proxy's address.
+- `trusted_proxy_hops` must match your real topology. Too high and the entry it reads is one the caller
+  wrote, a fresh identity per request; too low and everyone collapses onto the address of a proxy. With no
+  proxy in front it is `0`: the default, `1`, then trusts a header that only the caller writes.
+- `client_ip_key` answers the /64 of an IPv6 caller (`2001:db8:1:2::/64`), and an IPv4 address with no port. If
+  you store or compare that key, expect those forms.
 
 ## 4. Read the fail-open signals
 
@@ -78,6 +81,9 @@ Two lines of `cogno_sync.asgi` are not in that class: `event=rate_limited` and
 
 One exception: `event=group_room_lock_failed` (`group_lock`, below) means the opposite — the
 protected work was SKIPPED, not that it ran unguarded. See section 5.
+
+`cogno_sync.http_limits` says both: `event=http_limit_uncounted` is a guard that is not running, and
+`event=http_limit_closed` (ERROR) is a protected route that refuses everybody until its store answers.
 
 ## 5. The fail-CLOSED room lock and the worker skeleton
 
@@ -454,7 +460,40 @@ cannot see what yours does):
   answer, and `WHERE due_at = …` finds. If `due` and `get` read it differently, the row looks moved each time and
   never leaves; if the `WHERE` does not find it, no settle matches, and the message is sent again at every claim.
 
-## 10. What stays out of the library
+## 10. Limits per HTTP route
+
+`cogno_sync.http_limits` refuses what it cannot count. What a host brings to it:
+
+- **The paths and the numbers.** `RouteLimit(Limit(name, Allowance(…)), prefixes, key)`. A prefix is compared
+  letter by letter: `/login` covers `/login`, `/login/x` and `/logins`, and `/login/` covers the first two. It is
+  found with or without what a proxy or a mount puts in front, whether `root_path` ends in `/` or not. A path
+  no limit covers is not limited: write one over `("/",)` if everything should be.
+- **Which routes may go on uncounted.** `protected=False` is for a route where a limit bounds a cost. Leave
+  it out for a login, a code, the creation of a key or an account: there, whoever can make the store fail
+  would guess without a limit.
+- **`key`: who is calling.** It must be something one caller cannot change at will. By address: count the
+  proxies in front, and give `client_ip_key` that number (`0` when there are none, and the header is
+  ignored). It cuts an IPv6 address to its /64; a `key` of your own has to do that too. By login: only
+  where you gave the logins out, which is what `signed_in_or(…, only_under=…)` asks you to name.
+- **`bypass`: who is not counted.** A plain function with a proof in it, for example a credential your
+  process minted for its own inner calls. Never "it comes from this machine": behind a proxy everybody does.
+- **One store per process**, on the client you already have: `buckets_for(redis)`. The Redis user needs `EVAL`,
+  `TIME`, `HMGET`, `HSET` and `EXPIRE`. Keys are `<key_prefix><limit>:<digest>` and expire. A digest keeps an
+  address out of a listing of keys, and not from somebody who tries every address.
+- **`store_wait_s`** (2 s) is what a request waits for the store at most. Give the client a shorter timeout.
+- **What a refused caller reads.** `answer=` of the middleware takes the request and the result, and returns
+  the response. It is also where you log who was refused, if you must know: the library's own line has only
+  the name of the limit. A WebSocket is closed with `1013` before it is accepted.
+- **The order of the middlewares.** This one goes outside whatever is expensive to reach, and inside the one
+  that adds your CORS headers, or a browser does not see the refusal.
+- **What goes to a mailbox**: `SendLimiter`. Fold the recipient before you pass it, and say the same thing to
+  the caller for every refusal: `retry_after` is one number for all of them, so it gives nothing away.
+  - **`per_caller` is required**, and so is `caller=` in each `check`, by address as a rule. Without it one
+    caller who invents recipients uses up the day, and nobody else gets a code until tomorrow. All that it
+    allows in a day must stay under `per_day`; give it a small part.
+  - `one_caller_may_close_the_day=True` is for an application that has a limit by address on the route already.
+
+## 11. What stays out of the library
 
 Rates, ceilings, route prefixes, key formats, the message shown to a refused caller, and any
 escalation (a retry, a queue, a human). The primitives answer *may this proceed* and *has this

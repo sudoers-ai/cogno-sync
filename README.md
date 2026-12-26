@@ -6,7 +6,7 @@
 
 ## What this library owns
 
-Three things, the first of them the oldest:
+Four things, the first of them the oldest:
 
 1. **Coordination between processes**: the four ports in the table below, a lock that fails
    closed, a sliding window, and the skeleton of a background worker.
@@ -16,6 +16,8 @@ Three things, the first of them the oldest:
    refuses new ones meanwhile (`cogno_sync.drain`).
 3. **What is due to a person**: reminders and repeating tasks, from the hour they are written for to
    how their sending ended (`cogno_sync.jobs`).
+4. **Which HTTP call goes on**: a limit per route and caller, refused when it cannot be counted
+   (`cogno_sync.http_limits`).
 
 The second part is what a supervisor reads before it stops a process, so its limit matters: the
 library counts and refuses, and it never waits, signals or kills. The deadline is the supervisor's.
@@ -47,8 +49,9 @@ If you need the opposite (a strict guard that must refuse when it cannot verify)
 configure your way there — wrap the port and decide it in your own code, where the trade-off is
 visible.
 
-Two pieces of this library are not in that list, and say so where they are described: the room
-lock, which fails CLOSED, and the Redis store of the sliding window, which raises.
+Three pieces of this library are not in that list, and say so where they are described: the room
+lock, which fails CLOSED, the Redis store of the sliding window, which raises, and the HTTP limits,
+which refuse unless you say otherwise for a route.
 
 ## One client, one pool
 
@@ -130,7 +133,8 @@ app.add_middleware(RateLimitMiddleware, limiter=limiter,
 the **right**, because each proxy appends the address it saw. Reading the leftmost hop is
 spoofable: a caller sets the header and gets a fresh budget on every request. It is a
 constructor argument, never an environment read at import time, so a test can set it and two
-apps in one runtime can differ.
+apps in one runtime can differ. A header that arrives in several lines is read as one chain, and an
+IPv6 caller is counted by the /64 of its address, because one connection has all of it.
 
 `read_capped_body` reads a request body incrementally and raises `BodyTooLarge` past the limit —
 for the unauthenticated routes where the signature can only be verified *after* the payload is
@@ -154,6 +158,78 @@ router = APIRouter(route_class=capped_body_route(64 * 1024, door="signup"))
 `door` is your own literal, for the log line. `capped_body_route` needs FastAPI
 (`pip install "cogno-sync[fastapi]"`), imported only when it is called; everything else in the
 module needs Starlette alone.
+
+## Limits per route, that refuse when they cannot count
+
+`RateLimitMiddleware` lets everybody through while Redis is down, and its answer does not say so. That
+is right for a page and wrong for a login. `cogno_sync.http_limits` decides per route:
+
+```python
+import os
+
+from starlette.applications import Starlette
+from starlette.responses import PlainTextResponse
+from starlette.routing import Route
+
+from cogno_sync import client_from_url
+from cogno_sync.asgi import client_ip_key
+from cogno_sync.http_limits.asgi import HttpLimitMiddleware
+from cogno_sync.http_limits.buckets import buckets_for
+from cogno_sync.http_limits.limits import Allowance, Limit, Limiter
+from cogno_sync.http_limits.routes import RouteLimit, RouteLimiter
+
+
+def address(request):                       # who is calling is YOURS to say: how many proxies are in front?
+    return client_ip_key(request, trusted_proxy_hops=0)
+
+
+url = os.environ.get("REDIS_URL")
+store = buckets_for(client_from_url(url) if url else None,
+                    per_process_without_client=True)    # without this, no client is an error
+
+routes = RouteLimiter([
+    RouteLimit(Limit("login", Allowance.one_every(30, burst=5)), ("/login",), address),
+    RouteLimit(Limit("site", Allowance(burst=40, rate_per_sec=10), protected=False), ("/",), address),
+], Limiter(store))
+
+
+async def page(request):
+    return PlainTextResponse("hello")
+
+
+app = Starlette(routes=[Route("/login", page), Route("/menu", page)])
+app.add_middleware(HttpLimitMiddleware, routes=routes)
+```
+
+- **Protected is the default.** When the store fails, or takes longer than `store_wait_s`, `/login` answers
+  `503`. Only a limit built with `protected=False` goes on, and then the route finds
+  `Outcome.UNCOUNTED` in `request.scope["cogno_sync.http_limits"]`.
+- **A path is under every limit it matches**, asked in the order you wrote them; the first refusal is the
+  answer. Put the strict one first. `/login` covers `/login`, `/login/x` and `/logins`; `/login/` covers the
+  first two.
+- **Who is calling** is what your `key` returns. The library reads no header. A `key` that raises, or returns
+  nothing, refuses the call. `signed_in_or(identify, otherwise, only_under=…)` counts by login where you
+  gave the logins out, and by address everywhere else.
+- **Who is not counted** is what your `bypass` answers with a literal `True`. Without one, nobody.
+- **Per process only by name.** `ProcessBuckets` allows N workers N times the limit. It holds at most
+  `max_callers` buckets for each limit; when they are all taken, whoever is new shares one more.
+- **What goes to a mailbox** has a limit of its own, `SendLimiter`: so many per caller, so many per recipient,
+  and so many a day for everybody together:
+
+```python
+from cogno_sync import InMemoryDailyCap         # RedisDailyCap(redis) with more than one worker
+from cogno_sync.http_limits.sends import SendLimiter
+
+codes = SendLimiter(Limiter(store), day=InMemoryDailyCap(), day_name="codes", per_day=500,
+                    per_recipient=Limit("code", Allowance.one_every(900, burst=3)),
+                    per_caller=Limit("code-asked", Allowance.one_every(3600, burst=10)))
+
+
+async def send_code(request, email):
+    result = await codes.check(email.strip().lower(), caller=address(request))
+    if result.allowed:
+        ...                                     # and give the same answer when it was not
+```
 
 ## An exact window, over two keys
 
