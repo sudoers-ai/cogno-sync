@@ -279,6 +279,11 @@ reminder is not lost, not early, not another company's, and not sent after it wa
   the message was handed over: giving up there loses the mail. And do not leave the library to guess: a mailer
   that raises, that answers something with no `ok`, or that is cut at `max_send_s` is tried again, and the mail
   may arrive twice. One that catches the cancellation has a second to answer.
+- **A tenant that is switched off.** No sender of this library knows that it is: yours asks before it sends, and
+  answers `SendOutcome(False, "tenant_disabled", permanent=True)`. The row ends as abandoned with that reason,
+  and nothing was tried. `on_abandoned` counts every reason under its own name and leaves none out, so an alert
+  about your channels must leave this one out. A repeating task goes on to its next occurrence, as after any
+  other end.
 - **`on_abandoned_row(reminder, reason)`, a method you add to the sender**, tells whoever asked for a reminder
   that was given up on. No sender of this library has it: without yours that person is told nothing, and what is
   left is `event=reminder_abandoned` and the counts of `on_abandoned`.

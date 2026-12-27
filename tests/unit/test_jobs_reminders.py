@@ -126,6 +126,22 @@ def test_only_the_closed_alphabet_reaches_last_error():
         assert rem.error_class(value) == "other"
 
 
+def test_the_reasons_keep_their_order_and_a_new_one_goes_last():
+    """An application may keep a copy of this list, so a value never moves and never changes its text."""
+    assert rem.VALID_REMINDER_ERRORS == ("channel_4xx", "channel_5xx", "no_channel", "no_recipient", "transport",
+                                         "other", "tenant_disabled")
+    assert rem.VALID_REMINDER_ERRORS[-1] == rem.ERROR_TENANT_DISABLED
+
+
+async def test_a_row_closed_because_its_tenant_is_switched_off_says_so():
+    assert rem.error_class("tenant_disabled") == "tenant_disabled"
+    store = InMemoryReminderStore()
+    await store.add(row())
+    assert await store.mark_abandoned("r1", NOON, "tenant_disabled") is True
+    r = await store.get("r1", "acme")
+    assert (r.sent, r.status, r.last_error, r.delivered_at) == (True, "abandoned", "tenant_disabled", None)
+
+
 # ── the store ────────────────────────────────────────────────────────────────────────────
 
 class Clock:

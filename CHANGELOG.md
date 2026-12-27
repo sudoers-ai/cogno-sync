@@ -131,6 +131,10 @@
   what happens after an outage, and how to move a table and a loop that already exist are in section 9 of `docs/HOST_INTEGRATION.md`. **This widens
   what the library owns**: it now also decides when a message to a person is due, and how its sending
   ended.
+- `jobs.reminders.ERROR_TENANT_DISABLED` (`tenant_disabled`) — a reminder can be closed because its tenant was
+  switched off at its hour: nothing was tried, and it is not a channel fault. It is the last value of
+  `VALID_REMINDER_ERRORS`, and the others keep their place. Your sender answers it with `permanent=True`. If
+  your database has its own list of reasons (a `CHECK` on the column), add this one there first.
 - `LOGGING.md` is compared with the code by a test, in both directions.
 - `workers.heartbeat.watched` — one pass of a loop under a time it should never take. A pass over it is said
   at ERROR, again and again (`event=worker_pass_stuck`), and until it ends the heartbeats of the process claim

@@ -116,6 +116,19 @@ async def test_a_permanent_failure_is_given_up_on_at_once(caplog):
            "permanent=True to_sha=d1gest" in caplog.text
 
 
+async def test_a_tenant_that_is_switched_off_is_told_apart_from_a_channel_that_failed(caplog):
+    store = await filled(row("a"), row("b"))
+    sender, told = Sender(SendOutcome(False, "tenant_disabled", permanent=True),
+                          SendOutcome(False, "transport", permanent=True)), []
+
+    async def on_abandoned(tenant, classes):
+        told.append((tenant, classes))
+    assert await worker(store, sender, on_abandoned=on_abandoned).tick() == 0
+    assert await status(store, "a") == ("abandoned", "tenant_disabled", 0)
+    assert told == [("acme", {"tenant_disabled": 1, "transport": 1})]
+    assert "event=reminder_abandoned id=a tenant=acme attempts=0 error=tenant_disabled" in caplog.text
+
+
 async def five_passes_by_mail(*answers):
     """One row, and a mailer that gives these answers (the last one repeats): how many mails, how the row ended,
     who was told. The claim of a pass has ended when the next one comes, so a row that nobody settled is sent

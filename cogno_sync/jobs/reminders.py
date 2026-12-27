@@ -177,8 +177,9 @@ ERROR_NO_CHANNEL = "no_channel"      # the tenant has no channel this person is 
 ERROR_NO_RECIPIENT = "no_recipient"  # the row has nobody to send to
 ERROR_TRANSPORT = "transport"        # no answer: a timeout, a connection
 ERROR_OTHER = "other"                # it failed, and nothing above can be read off the failure
+ERROR_TENANT_DISABLED = "tenant_disabled"  # the tenant was off at the hour: nothing was tried, no channel fault
 VALID_REMINDER_ERRORS = (ERROR_CHANNEL_4XX, ERROR_CHANNEL_5XX, ERROR_NO_CHANNEL,
-                         ERROR_NO_RECIPIENT, ERROR_TRANSPORT, ERROR_OTHER)
+                         ERROR_NO_RECIPIENT, ERROR_TRANSPORT, ERROR_OTHER, ERROR_TENANT_DISABLED)
 
 
 def error_class(value: object) -> str:
