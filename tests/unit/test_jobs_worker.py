@@ -22,8 +22,8 @@ import pytest
 import virtual_time
 from cogno_sync.jobs import _calls
 from cogno_sync.jobs import reminders as rem
-from cogno_sync.jobs.reminders import InMemoryReminderStore, Reminder, UnguardedReminderStore
-from cogno_sync.jobs.senders import LoggingReminderSender, SendOutcome
+from cogno_sync.jobs.reminders import InMemoryReminderStore, Reminder, UnguardedReminderStore, WallClock
+from cogno_sync.jobs.senders import EmailReminderSender, LoggingReminderSender, SendOutcome
 from cogno_sync.jobs.worker import ReminderWorker
 from cogno_sync.workers import heartbeat
 
@@ -114,6 +114,61 @@ async def test_a_permanent_failure_is_given_up_on_at_once(caplog):
     assert await status(store) == ("abandoned", "no_recipient", 0)
     assert "event=reminder_abandoned id=r1 tenant=acme attempts=0 error=no_recipient settled=True " \
            "permanent=True to_sha=d1gest" in caplog.text
+
+
+async def five_passes_by_mail(*answers):
+    """One row, and a mailer that gives these answers (the last one repeats): how many mails, how the row ended,
+    who was told. The claim of a pass has ended when the next one comes, so a row that nobody settled is sent
+    again."""
+    clock, mails, told = Clock(), [], []
+
+    class Mailer:
+        def addresses(self, stored):
+            return [stored]
+
+        async def deliver(self, to, subject, body, event):
+            mails.append(to)
+            return answers[min(len(mails), len(answers)) - 1]
+
+    class Tells(EmailReminderSender):
+        async def on_abandoned_row(self, reminder, reason):
+            told.append((reminder.reminder_id, reason))
+    store = await filled(row(recipient="a@example.com"), store=InMemoryReminderStore(clock=clock))
+    sender = Tells(Mailer(), clock=WallClock("UTC"), subject="Your visit", duration_minutes=40,
+                   organizer_email="desk@example.com")
+    w = worker(store, sender, max_attempts=5, clock=clock)
+    for _ in range(5):
+        await w.tick()
+        clock.t += store.lease_s + 1
+    return len(mails), await status(store), told
+
+
+async def test_a_mail_the_server_may_have_taken_is_not_sent_again(caplog):
+    caplog.set_level(logging.DEBUG)
+    lost = SendOutcome(False, "transport", permanent=True, reason="answer_lost")
+    assert await five_passes_by_mail(lost) == (1, ("abandoned", "transport", 0), [("r1", "answer_lost")])
+    assert "event=reminder_abandoned id=r1" in caplog.text and "answer_lost" not in caplog.text
+
+
+async def test_and_with_a_mailer_that_does_not_say_so_it_is_sent_until_the_limit():
+    """The control: the same mailer, without ``permanent``."""
+    mails, end, told = await five_passes_by_mail(SendOutcome(False, "transport", reason="answer_lost"))
+    assert (mails, end) == (5, ("abandoned", "transport", 5)) and [rid for rid, _ in told] == ["r1"]
+
+
+async def test_a_mail_refused_for_now_is_tried_again_and_arrives():
+    refused = SendOutcome(False, "channel_4xx")
+    assert await five_passes_by_mail(refused, refused, SendOutcome(True)) == (3, ("delivered", "", 2), [])
+
+
+async def test_a_delivery_that_also_says_permanent_is_a_delivery():
+    store = await filled()
+    assert await worker(store, Sender(SendOutcome(True, permanent=True))).tick() == 1
+    assert (await status(store))[0] == "delivered"
+
+
+async def test_a_mailer_that_says_it_settled_the_row_does_not_keep_it_in_the_queue():
+    assert await five_passes_by_mail(SendOutcome(True, self_settled=True)) == (1, ("delivered", "", 0), [])
 
 
 async def test_a_sender_with_send_alone_answers_yes_or_no():
@@ -758,6 +813,30 @@ async def test_a_message_that_left_and_could_not_be_settled_is_settled_and_not_s
     assert w._unsettled == {}, "and it is forgotten"
 
 
+@pytest.mark.parametrize("memory, times", [(1000, 1), (0, 3)], ids=["remembered", "no memory"])
+async def test_a_message_given_up_on_for_good_is_not_sent_again_when_that_could_not_be_written(memory, times):
+    """It may have arrived. The next claims only write the end of the row, and whoever asked is told once."""
+    class Away(InMemoryReminderStore):
+        down = True
+
+        async def mark_abandoned(self, *args):
+            if self.down:
+                self._claims.clear()
+                raise ConnectionError("the database is away")
+            return await super().mark_abandoned(*args)
+    lost = SendOutcome(False, "transport", permanent=True, reason="answer_lost")
+    store, sender = await filled(store=Away()), Sender(lost)
+    w = worker(store, sender, unsettled_memory=memory)
+    for _ in range(2):
+        with pytest.raises(ConnectionError):
+            await w.tick()
+    assert sender.told == []
+    store.down = False
+    assert await w.tick() == 0 and await status(store) == ("abandoned", "transport", 0)
+    assert sender.sent == ["r1"] * times and sender.told == [("r1", "answer_lost")]
+    assert w._unsettled == {}, "and it is forgotten"
+
+
 async def test_the_memory_is_bounded_and_zero_is_none():
     for size, again in ((1, ["a", "b", "a"]), (0, ["a", "b", "a", "b"])):
         store, sender = await filled(row("a"), row("b"), store=Flaky()), Sender()
@@ -915,6 +994,113 @@ async def test_a_moved_row_is_a_new_message_even_if_the_old_one_was_not_settled(
     store.down = False
     await store.add(row(due=NOON - timedelta(minutes=5)))
     assert await w.tick() == 1 and sender.sent == ["r1", "r1"]
+
+
+MAYBE_THERE = SendOutcome(False, "transport", permanent=True, reason="answer_lost")
+
+
+async def _given_up_on_and_not_written(*rids, answer=MAYBE_THERE, **over):
+    """A worker that gave these rows up while the store could not write it. The store can now."""
+    stuck = set(rids)
+    store = await filled(*map(row, rids), store=_failing_on(stuck, ("mark_abandoned",))())
+    sender = Sender(answer)
+    w = worker(store, sender, **over)
+    with pytest.raises(ConnectionError):
+        await w.tick()
+    stuck.clear()
+    store._claims.clear()
+    return store, sender, w
+
+
+@pytest.mark.parametrize("over, again", [({}, []), ({"unsettled_memory": 1}, ["a"]),
+                                         ({"unsettled_memory": 0}, ["a", "b"])], ids=["the default", "one", "none"])
+async def test_what_was_given_up_on_is_remembered_within_the_same_bound(over, again):
+    """Past the bound the oldest is forgotten, and goes out again. Nobody has to ask for the memory."""
+    store, sender, w = await _given_up_on_and_not_written("a", "b", **over)
+    assert len(w._unsettled) == 2 - len(again)
+    assert await w.tick() == 0 and sender.sent == ["a", "b", *again]
+    assert w._unsettled == {} and {(await status(store, r))[0] for r in "ab"} == {"abandoned"}
+
+
+async def test_it_holds_back_that_message_and_no_other_one_to_the_same_person():
+    """Another reminder goes out in the very pass that only writes the first; and so does the first, moved."""
+    store, sender, w = await _given_up_on_and_not_written("r1")
+    sender.script = [SendOutcome(True)]
+    await store.add(row("r2"))
+    assert await w.tick() == 1 and sender.sent == ["r1", "r2"] and (await status(store))[0] == "abandoned"
+    store, sender, w = await _given_up_on_and_not_written("r1")
+    sender.script = [SendOutcome(True)]
+    await store.add(row("r1", due=NOON - timedelta(minutes=5)))
+    assert await w.tick() == 1 and sender.sent == ["r1", "r1"] and sender.told == []
+
+
+async def test_a_failure_that_was_not_for_good_is_not_held_back_even_at_its_limit():
+    """Nobody said that it may have arrived: it is tried once more, and that may be the try that delivers it."""
+    store, sender, w = await _given_up_on_and_not_written("r1", answer=FAIL, max_attempts=1)
+    sender.script = [SendOutcome(True)]
+    assert await w.tick() == 1 and sender.sent == ["r1", "r1"] and (await status(store))[0] == "delivered"
+
+
+async def test_a_give_up_whose_write_is_cut_by_a_stop_is_remembered_too():
+    writing = asyncio.Event()
+
+    class Hangs(InMemoryReminderStore):
+        hang = True
+
+        async def mark_abandoned(self, *args):
+            if self.hang:
+                self._claims.clear()
+                writing.set()
+                await asyncio.Event().wait()
+            return await super().mark_abandoned(*args)
+    store, sender = await filled(store=Hangs()), Sender(MAYBE_THERE)
+    w = worker(store, sender, settle_grace_s=0.01)
+    task = asyncio.create_task(w.tick())
+    await asyncio.wait_for(writing.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.01)
+    store.hang = False
+    assert await w.tick() == 0 and sender.sent == ["r1"] and (await status(store))[0] == "abandoned"
+
+
+async def test_a_give_up_recorded_later_tells_how_late_the_reminder_was():
+    """The pass that only writes it hands over the row as the store has it, and a store keeps no ``late_s``."""
+    told = []
+
+    class Copies(InMemoryReminderStore):       # as a database does: what the worker wrote on a row is not there
+        down = True
+
+        async def due(self, now):
+            return [replace(r, late_s=0.0) for r in await super().due(now)]
+
+        async def get(self, *args):
+            return replace(await super().get(*args), late_s=0.0)
+
+        async def mark_abandoned(self, *args):
+            if self.down:
+                self._claims.clear()
+                raise ConnectionError("the database is away")
+            return await super().mark_abandoned(*args)
+
+    class Tells(Sender):
+        async def on_abandoned_row(self, reminder, reason):
+            told.append((reminder.reminder_id, reason, reminder.late_s))
+    store, sender = await filled(store=Copies()), Tells(MAYBE_THERE)
+    w = worker(store, sender)
+    with pytest.raises(ConnectionError):
+        await w.tick(NOON + timedelta(seconds=120))
+    store.down = False
+    assert await w.tick(NOON + timedelta(seconds=300)) == 0 and sender.sent == ["r1"]
+    assert told == [("r1", "answer_lost", 300.0)]
+
+
+async def test_a_worker_that_did_not_give_it_up_does_not_know_and_sends_it_again():
+    """The fourth way the module names: another process, or this one after a restart."""
+    store, sender, _gave_up = await _given_up_on_and_not_written("r1")
+    assert await worker(store, sender).tick() == 0 and sender.sent == ["r1", "r1"]
+    assert await status(store) == ("abandoned", "transport", 0) and sender.told == [("r1", "answer_lost")]
 
 
 # ── told twice: the ways that are left ───────────────────────────────────────────────────

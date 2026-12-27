@@ -272,6 +272,16 @@ reminder is not lost, not early, not another company's, and not sent after it wa
 - **A sender.** `send_outcome` answers with a class of error, never its text. `permanent=True` gives up at
   once; `self_settled=True` says the sender wrote the end of the row itself. `RoutingReminderSender` sends
   on the channel your directory records for the person, and sends nothing when no channel is known.
+  The mailer of `EmailReminderSender` says `permanent=True` when the server may have taken the message and
+  its answer was lost: the reminder is then not sent again, **and it may never have arrived**. (When the store
+  cannot write that it was given up on, this worker remembers it; another one, or this one after a restart,
+  sends it again.) Any other failure is tried again. Leave `permanent` out when the connection was lost BEFORE
+  the message was handed over: giving up there loses the mail. And do not leave the library to guess: a mailer
+  that raises, that answers something with no `ok`, or that is cut at `max_send_s` is tried again, and the mail
+  may arrive twice. One that catches the cancellation has a second to answer.
+- **`on_abandoned_row(reminder, reason)`, a method you add to the sender**, tells whoever asked for a reminder
+  that was given up on. No sender of this library has it: without yours that person is told nothing, and what is
+  left is `event=reminder_abandoned` and the counts of `on_abandoned`.
 - **Where a delivery is counted**: `on_sent`, after the row is settled. When it raises, or passes
   `hook_timeout_s`, it is logged and the message is not sent again. Check at start-up that your meter
   exists. A hook must end when it is cancelled: one that swallows the cancellation goes on running behind

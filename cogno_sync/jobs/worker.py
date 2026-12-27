@@ -58,8 +58,8 @@ from typing import Any, Awaitable, Callable, Collection, Coroutine, Mapping, Opt
 from cogno_sync._numbers import count, seconds
 from cogno_sync.jobs._calls import apart, ended, followed, hook, leave
 from cogno_sync.jobs.recurring import STATUS_ACTIVE, arm_next, draw_due, hour_to_send
-from cogno_sync.jobs.reminders import ERROR_OTHER, KIND_SCHEDULED_TASK, Reminder, asked_for, error_class
-from cogno_sync.jobs.senders import Digest, SendOutcome, classify_send_exception, shown
+from cogno_sync.jobs.reminders import ERROR_OTHER, KIND_SCHEDULED_TASK, Reminder, asked_for
+from cogno_sync.jobs.senders import Digest, SendOutcome, classify_send_exception, outcome_of, shown
 from cogno_sync.workers.heartbeat import watched
 
 log = logging.getLogger(__name__)
@@ -163,8 +163,9 @@ class ReminderWorker:
         self._as_delivered = rehearsal_as_delivered is True
         self._every_missed = every_missed is True
         self._clock = clock
-        #: What was sent and could not be settled, oldest first.
-        self._unsettled: "OrderedDict[tuple[str, str, datetime], None]" = OrderedDict()
+        #: What must not be sent again and could not be settled, oldest first: ``None`` for a delivery, and for
+        #: a message given up on for good, which may have arrived, its outcome.
+        self._unsettled: "OrderedDict[tuple[str, str, datetime], Optional[SendOutcome]]" = OrderedDict()
         #: What :meth:`_look` read in a row that had changed, for the next time it is claimed.
         self._changed: "OrderedDict[tuple[str, str, datetime], tuple[object, ...]]" = OrderedDict()
         #: The rows the store failed on the last time. They go last.
@@ -236,7 +237,7 @@ class ReminderWorker:
                     if there is None:
                         continue
                     r = there
-                    r.late_s = max(0.0, (now - key[2]).total_seconds())
+                r.late_s = max(0.0, (now - key[2]).total_seconds())
                 if self._max_send_s is not None and until - self._clock() <= self._max_send_s:
                     log.warning("event=reminder_claim_expired left=%d — the claim could end before the next "
                                 "send does; the rest waits for the next claim", len(rows) - i)
@@ -363,6 +364,10 @@ class ReminderWorker:
         if key in self._unsettled or rehearse:
             left.set_result(None)
         if key in self._unsettled:
+            given_up = self._unsettled[key]
+            if given_up is not None:
+                await self._abandon(r, key, now, given_up, r.attempts, abandoned)
+                return 0
             await self._settle(r, key)
             await self._go_on(r, key, now)
             return 0
@@ -399,12 +404,7 @@ class ReminderWorker:
         except Exception as exc:  # noqa: BLE001 — see the docstring
             log.warning("event=reminder_send_failed id=%s error=%s", r.reminder_id, type(exc).__name__)
             return SendOutcome(False, classify_send_exception(exc))
-        rehearsed = getattr(out, "rehearsed", False) is True
-        ok = bool(getattr(out, "ok", False)) and not rehearsed
-        return SendOutcome(ok, "" if ok else error_class(getattr(out, "error", "")),
-                           permanent=getattr(out, "permanent", False) is True,
-                           reason="" if ok else str(getattr(out, "reason", "") or ""),
-                           self_settled=getattr(out, "self_settled", False) is True, rehearsed=rehearsed)
+        return outcome_of(out)
 
     # ── how it ends ──────────────────────────────────────────────────────────────────────
     async def _settle(self, r: Reminder, key: "tuple[str, str, datetime]") -> None:
@@ -416,14 +416,17 @@ class ReminderWorker:
             log.warning("event=reminder_unsettled id=%s tenant=%s error=%s — sent and not marked: "
                         "another worker, or this one after a restart, would send it again", r.reminder_id,
                         r.tenant_id, type(exc).__name__)
-            self._unsettled[key] = None
-            while len(self._unsettled) > self._memory:
-                self._unsettled.popitem(last=False)
+            self._remember(key, None)
             raise
         self._unsettled.pop(key, None)
         if not settled:
             log.warning("event=reminder_settle_refused id=%s sent_for=%s — the row moved since it was "
                         "claimed; it stays queued for its new hour", r.reminder_id, key[2])
+
+    def _remember(self, key: "tuple[str, str, datetime]", given_up: "Optional[SendOutcome]") -> None:
+        self._unsettled[key] = given_up
+        while len(self._unsettled) > self._memory:
+            self._unsettled.popitem(last=False)
 
     async def _delivered(self, r: Reminder, key: "tuple[str, str, datetime]", now: datetime,
                          self_settled: bool) -> None:
@@ -459,8 +462,15 @@ class ReminderWorker:
     async def _abandon(self, r: Reminder, key: "tuple[str, str, datetime]", now: datetime, out: SendOutcome,
                        attempts: int, abandoned: "dict[str, dict[str, int]]") -> None:
         """Give up on a row. Whoever asked for it is told only when the give-up was WRITTEN: a refused one
-        is a row that moved, or that somebody else delivered."""
-        settled = bool(await self._store.mark_abandoned(r.reminder_id, key[2], out.error))
+        is a row that moved, or that somebody else delivered. One that is ``permanent`` and could not be written
+        is remembered like a delivery: the message may have arrived, so the next claim only writes it."""
+        try:
+            settled = bool(await self._store.mark_abandoned(r.reminder_id, key[2], out.error))
+        except BaseException:
+            if out.permanent:
+                self._remember(key, out)
+            raise
+        self._unsettled.pop(key, None)
         log.warning("event=reminder_abandoned id=%s tenant=%s attempts=%d error=%s settled=%s "
                     "permanent=%s to_sha=%s", r.reminder_id, r.tenant_id, attempts, out.error, settled,
                     out.permanent, shown(self._digest, r.recipient))

@@ -44,6 +44,16 @@
 - The real-Redis suite skips the case that needs a user of its own on a server that cannot create one
   (no `ACL` before Redis 6, or a client without the right to it). It failed there: deleting the user
   that was never created raised in place of the skip.
+- **A reminder by e-mail that the server may have taken is not sent again when your mailer says so.**
+  `EmailReminderSender` kept `ok` and `error` of what the mailer answered and dropped the rest, so a mail
+  whose answer was lost went out up to `max_attempts` times. `permanent`, `reason` and `rehearsed` now reach
+  the worker. `self_settled` does not, because a mailer does not touch the store. A rehearsal is not a
+  delivery, even with `ok=True`. An answer with no `ok` is a failure that is tried again, and no longer raises,
+  so `event=reminder_send_failed` does not name it. `outcome_of` (new) is that reading, and the worker's too.
+- **A message given up on for good is not sent again by the same worker when that could not be written.**
+  `ReminderWorker` remembered a delivery the store failed to settle, and not a `permanent=True`: each claim sent
+  the message again until the store took the write. It is remembered in the same place (`unsettled_memory`), and
+  the next claim only writes it.
 
 ### Added
 

@@ -41,7 +41,8 @@ class SendOutcome:
 
     ok: bool
     error: str = ""              # "" on success, else one of VALID_REMINDER_ERRORS
-    #: Trying again cannot help (the person was removed, it is too late): give up now.
+    #: Give up now: trying again cannot help (the person was removed, it is too late), or could tell the
+    #: person twice (the message may have been taken, and the answer was lost).
     permanent: bool = False
     #: The fine reason, a closed code of YOURS, handed to ``on_abandoned_row``. Never logged.
     reason: str = ""
@@ -67,6 +68,18 @@ class ReminderSender(Protocol):
     """
 
     async def send(self, reminder: Reminder) -> bool: ...
+
+
+def outcome_of(answer: object) -> SendOutcome:
+    """``answer`` as a :class:`SendOutcome`, whatever object it is, read the careful way: with no ``ok`` it
+    is not a delivery, only ``True`` itself says ``permanent``, ``self_settled`` or ``rehearsed``, a rehearsal
+    is not a delivery, and the error of a failure is its class."""
+    rehearsed = getattr(answer, "rehearsed", False) is True
+    ok = bool(getattr(answer, "ok", False)) and not rehearsed
+    return SendOutcome(ok, "" if ok else error_class(getattr(answer, "error", "")),
+                       permanent=getattr(answer, "permanent", False) is True,
+                       reason="" if ok else str(getattr(answer, "reason", "") or ""),
+                       self_settled=getattr(answer, "self_settled", False) is True, rehearsed=rehearsed)
 
 
 # ── reading a failure ────────────────────────────────────────────────────────────────────
@@ -308,7 +321,8 @@ class ReminderMailer(Protocol):
     def addresses(self, stored: str) -> "Sequence[str]": ...
     def event(self, *, uid: str, summary: str, dtstart: datetime, dtend: datetime, organizer_email: str,
               organizer_name: str, attendees: "Sequence[str]", location: str) -> Any: ...
-    # `event` is what the method above returned, or None for a plain message.
+    # `event` is what the method above returned, or None for a plain message. Answer `permanent=True` when the
+    # server may have taken the message and its answer was lost: it is then not sent again.
     async def deliver(self, to: "Sequence[str]", subject: str, body: str,
                       event: Any) -> SendOutcome: ...
 
@@ -316,7 +330,7 @@ class ReminderMailer(Protocol):
 class EmailReminderSender:
     """A reminder by e-mail. A row that has ``start_at`` takes a calendar event with it, from
     ``start_at`` (with its zone put back) and ``duration_minutes`` long; ``with_event=False`` sends only
-    the text."""
+    the text. How the send ended is what the mailer says, but for ``self_settled``, which it cannot say."""
 
     def __init__(self, mailer: ReminderMailer, *, clock: WallClock, subject: str,
                  duration_minutes: "Union[int, float]", organizer_email: str, organizer_name: str = "",
@@ -342,8 +356,16 @@ class EmailReminderSender:
             event = self._mailer.event(
                 uid=reminder.reminder_id, summary=reminder.summary, dtstart=start,
                 dtend=start + self._length, attendees=to, location=reminder.location, **self._organizer)
-        out = await self._mailer.deliver(to, self._subject, self._text(reminder), event)
-        return SendOutcome(True) if out.ok else SendOutcome(False, error_class(out.error))
+        answer = await self._mailer.deliver(to, self._subject, self._text(reminder), event)
+        out, reason = outcome_of(answer), getattr(answer, "reason", "")
+        if out.rehearsed:
+            return SendOutcome(False, rehearsed=True)
+        if out.ok:
+            return SendOutcome(True)
+        # Not `self_settled`: a mailer does not touch the store, and a row nobody settled comes back for ever.
+        # Nor a `reason` that is not a text: an exception put there would bring the server's words with it.
+        return SendOutcome(False, out.error, permanent=out.permanent,
+                           reason=reason if isinstance(reason, str) else "")
 
 
 # ── none ─────────────────────────────────────────────────────────────────────────────────
