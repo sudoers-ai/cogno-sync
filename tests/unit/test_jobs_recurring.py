@@ -657,7 +657,7 @@ async def test_a_task_goes_on_after_a_write_that_failed_and_whoever_asked_is_tol
         await w.tick()
     await w.tick()
     there = await store.get(rec.task_reminder_id("t1"), "acme")
-    assert told == [eight] and out == [eight] * (2 if call == "mark_abandoned" else 1)
+    assert told == [eight] and out == [eight], "neither a delivery nor what was given up on for good goes twice"
     assert (there.due_at, there.sent) == ((eight, True) if call == "rearm" else (eight + timedelta(days=1), False))
 
 

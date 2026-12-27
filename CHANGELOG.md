@@ -50,6 +50,10 @@
   the worker. `self_settled` does not, because a mailer does not touch the store. A rehearsal is not a
   delivery, even with `ok=True`. An answer with no `ok` is a failure that is tried again, and no longer raises,
   so `event=reminder_send_failed` does not name it. `outcome_of` (new) is that reading, and the worker's too.
+- **A message given up on for good is not sent again by the same worker when that could not be written.**
+  `ReminderWorker` remembered a delivery the store failed to settle, and not a `permanent=True`: each claim sent
+  the message again until the store took the write. It is remembered in the same place (`unsettled_memory`), and
+  the next claim only writes it.
 
 ### Added
 
