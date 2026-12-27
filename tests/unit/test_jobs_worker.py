@@ -1065,6 +1065,37 @@ async def test_a_give_up_whose_write_is_cut_by_a_stop_is_remembered_too():
     assert await w.tick() == 0 and sender.sent == ["r1"] and (await status(store))[0] == "abandoned"
 
 
+async def test_a_give_up_recorded_later_tells_how_late_the_reminder_was():
+    """The pass that only writes it hands over the row as the store has it, and a store keeps no ``late_s``."""
+    told = []
+
+    class Copies(InMemoryReminderStore):       # as a database does: what the worker wrote on a row is not there
+        down = True
+
+        async def due(self, now):
+            return [replace(r, late_s=0.0) for r in await super().due(now)]
+
+        async def get(self, *args):
+            return replace(await super().get(*args), late_s=0.0)
+
+        async def mark_abandoned(self, *args):
+            if self.down:
+                self._claims.clear()
+                raise ConnectionError("the database is away")
+            return await super().mark_abandoned(*args)
+
+    class Tells(Sender):
+        async def on_abandoned_row(self, reminder, reason):
+            told.append((reminder.reminder_id, reason, reminder.late_s))
+    store, sender = await filled(store=Copies()), Tells(MAYBE_THERE)
+    w = worker(store, sender)
+    with pytest.raises(ConnectionError):
+        await w.tick(NOON + timedelta(seconds=120))
+    store.down = False
+    assert await w.tick(NOON + timedelta(seconds=300)) == 0 and sender.sent == ["r1"]
+    assert told == [("r1", "answer_lost", 300.0)]
+
+
 async def test_a_worker_that_did_not_give_it_up_does_not_know_and_sends_it_again():
     """The fourth way the module names: another process, or this one after a restart."""
     store, sender, _gave_up = await _given_up_on_and_not_written("r1")

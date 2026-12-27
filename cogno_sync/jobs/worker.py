@@ -237,7 +237,7 @@ class ReminderWorker:
                     if there is None:
                         continue
                     r = there
-                    r.late_s = max(0.0, (now - key[2]).total_seconds())
+                r.late_s = max(0.0, (now - key[2]).total_seconds())
                 if self._max_send_s is not None and until - self._clock() <= self._max_send_s:
                     log.warning("event=reminder_claim_expired left=%d — the claim could end before the next "
                                 "send does; the rest waits for the next claim", len(rows) - i)
