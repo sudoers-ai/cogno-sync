@@ -47,6 +47,7 @@ RULE_WEEKLY = "weekly"
 RULE_MONTHLY = "monthly"
 VALID_RULE_KINDS = (RULE_DAILY, RULE_WEEKLY, RULE_MONTHLY)
 
+# The same words, in the same order, as `cogno_homeo.vocabulary.dates.WEEKDAY_CODES`.
 _WEEKDAY_TOKENS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")      # in `datetime.weekday()` order
 _WEEKDAY_INDEX = {tok: i for i, tok in enumerate(_WEEKDAY_TOKENS)}
 
