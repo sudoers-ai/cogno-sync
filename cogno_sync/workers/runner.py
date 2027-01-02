@@ -50,6 +50,7 @@ EXIT_LOCK_LOST = 4      # it was alone and can no longer prove it
 
 
 # ── settings that arrive as text ─────────────────────────────────────────────────────────
+# The same words as `cogno_homeo.vocabulary.switches.OFF`.
 _OFF_TOKENS = frozenset({"0", "false", "no", "off"})
 
 
